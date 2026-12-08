@@ -177,6 +177,13 @@ typedef NS_ENUM(NSInteger, PTStreamProfile) {
 - (void)fetchFileAtIndex:(int)index timeout:(NSTimeInterval)timeout completion:(void (^)(NSData * _Nullable data))completion;
 
 /**
+ The file on disk, once every one of its pieces is verified: a player can read it directly (the next track of a playlist, queued for gapless playback while the stream's server still serves the current one). nil before, in bounded mode (its data is deleted as it is read), or for an index out of range.
+
+ @param index  The file, an index in the list the selection block got (`torrentFileNames`).
+ */
+- (nullable NSURL *)localURLOfCompleteFileAtIndex:(int)index;
+
+/**
  Download rate limit of this stream's torrent, in bytes per second; 0 (default) for none. Can be set before the start (applied when the torrent is added) or at any time while it runs. For a stream prepared ahead of time (the next track of a playlist, from another torrent) next to the one playing: lift it (0) when it becomes the stream played. Ignored by a stream that joined a download's torrent.
  */
 @property (atomic) int downloadRateLimit;

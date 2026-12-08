@@ -836,6 +836,35 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertEqualObjects(session.networkSettingsForTesting[@"upload_rate_limit"], @0);
 }
 
+/// A prefetched file, once complete, is on disk where a player can read it directly; not
+/// before.
+- (void)testACompleteFileHasALocalURL {
+    NSString *name = packFiles()[0].name;
+    NSString *next = packFiles()[2].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"local"];
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+    int const nextIndex = indexOfName(streamer.torrentFileNames, next);
+    NSURL *before = [streamer localURLOfCompleteFileAtIndex:nextIndex];
+    [streamer prefetchFileAtIndex:nextIndex];
+    __block NSURL *local = nil;
+    spin(30, ^BOOL { local = [streamer localURLOfCompleteFileAtIndex:nextIndex]; return local != nil; });
+    NSData *onDisk = local ? [NSData dataWithContentsOfURL:local] : nil;
+    NSURL *outOfRange = [streamer localURLOfCompleteFileAtIndex:999];
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertTrue(result->ready, @"ready: %@", result->error);
+    XCTAssertNil(before, @"not prefetched yet: no local URL");
+    XCTAssertTrue(local.isFileURL, @"complete: %@", local);
+    XCTAssertEqualObjects(onDisk, [NSData dataWithContentsOfFile:[gPackDir stringByAppendingPathComponent:next]], @"its exact bytes");
+    XCTAssertNil(outOfRange);
+}
+
 /// A small file of the torrent (a CUE sheet) is fetched next to the stream, at once, with
 /// its exact bytes.
 - (void)testASmallFileIsFetchedNextToTheStream {

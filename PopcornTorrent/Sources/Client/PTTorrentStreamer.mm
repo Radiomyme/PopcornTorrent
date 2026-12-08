@@ -1402,6 +1402,24 @@ static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
     dispatch_resume(timer);
 }
 
+- (NSURL *)localURLOfCompleteFileAtIndex:(int)index {
+    if (!_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull) return nil;
+    torrent_handle const th = _torrentHandle;
+    auto ti = th.torrent_file();
+    if (!ti || index < 0 || index >= ti->num_files()) return nil;
+    file_index_t const file(index);
+    int64_t const size = ti->files().file_size(file);
+    if (size > 0) {
+        piece_index_t const last = ti->map_file(file, size - 1, 0).piece;
+        for (piece_index_t piece = ti->map_file(file, 0, 0).piece; piece <= last; ++piece) {
+            if (!th.have_piece(piece)) return nil;
+        }
+    }
+    NSString *path = [self.savePath stringByAppendingPathComponent:
+                      [NSString stringWithUTF8String:ti->files().file_path(file).c_str()]];
+    return [NSURL fileURLWithPath:path];
+}
+
 #pragma mark - Shared torrents
 
 - (BOOL)isGuest {
