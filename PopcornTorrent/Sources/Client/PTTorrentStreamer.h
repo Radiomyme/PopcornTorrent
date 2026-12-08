@@ -101,6 +101,11 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
 @property (atomic, copy, nullable) NSString *downloadDirectoryOverride;
 
 /**
+ Name of the folder, inside the download directory, that holds this stream's torrent data and resume data. `nil` (default): derived from the magnet link or the `.torrent` file (an MD5 of it), so the same torrent named by two different magnets gets two folders. Set it (to the info-hash, say) to find a torrent's data again whatever link names it: an app keeping a cache of torrents. Set it before starting the stream.
+ */
+@property (atomic, copy, nullable) NSString *directoryName;
+
+/**
  Begins streaming of a torrent.
  
  @param filePathOrMagnetLink    The direct link of a locally stored `.torrent` file or a `magnet:?` link.

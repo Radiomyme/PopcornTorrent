@@ -148,7 +148,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
                                     selectFileToStream:(PTTorrentStreamerSelection)callback{
     self.selectionBlock = callback;
     [self startStreamingFromFileOrMagnetLink:filePathOrMagnetLink
-                               directoryName:nil
+                               directoryName:self.directoryName.length > 0 ? self.directoryName : nil
                                     progress:progress
                                  readyToPlay:readyToPlay
                                      failure:failure];

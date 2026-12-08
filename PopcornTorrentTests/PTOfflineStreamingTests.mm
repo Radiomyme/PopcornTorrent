@@ -606,6 +606,49 @@ static BOOL PTInternetTestsRequested(void) {
     [self cancel:next deleteData:YES];
 }
 
+/// A cache keyed by info-hash: with `directoryName` set, the same torrent named by another
+/// magnet (another display name) finds its folder and its data again.
+- (void)testDirectoryNameFindsTheDataWhateverTheMagnet {
+    NSString *directory = [self streamDirectory];
+    NSString *wanted = packFiles()[2].name;
+    NSString *folder = @"B5F0CACHEKEY";
+    int (^choose)(NSArray<NSString *> *) = ^int(NSArray<NSString *> *names) { return indexOfName(names, wanted); };
+
+    auto first = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = directory;
+    streamer.directoryName = folder;
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPublicMagnet progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { first->serverURL = u; first->ready = YES; }
+        failure:^(NSError *e) { first->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return choose(names); }];
+    [self waitFor:streamer result:first seconds:20];
+    XCTAssertTrue(first->ready, @"%@", first->error);
+    XCTAssertEqualObjects(streamer.savePath, [directory stringByAppendingPathComponent:folder]);
+    spin(10, ^BOOL { return streamer.isFileComplete; });
+    XCTAssertTrue(streamer.isFileComplete);
+    [self cancel:streamer deleteData:NO];
+    int64_t const uploadedBefore = [gSeeder uploadedBytes];
+
+    auto second = std::make_shared<StreamResult>();
+    PTTorrentStreamer *again = [[PTTorrentStreamer alloc] init];
+    again.downloadDirectoryOverride = directory;
+    again.directoryName = folder;
+    NSString *otherMagnet = [[gPublicMagnet componentsSeparatedByString:@"&dn="].firstObject
+                             stringByAppendingString:@"&dn=Another%20Name%20%5BFLAC%5D"];
+    [again startStreamingFromMultiTorrentFileOrMagnetLink:otherMagnet progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { second->serverURL = u; second->ready = YES; }
+        failure:^(NSError *e) { second->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return choose(names); }];
+    spin(15, ^BOOL { return second->ready || second->error != nil; });
+    XCTAssertNil(second->error, @"%@", second->error);
+    XCTAssertTrue(second->ready, @"ready from the data in the same folder");
+    XCTAssertEqualObjects(again.savePath, [directory stringByAppendingPathComponent:folder]);
+    XCTAssertLessThan([gSeeder uploadedBytes] - uploadedBefore, 64 * kKiB, @"nothing downloaded again");
+    [self checkServedBytesOf:wanted size:packFiles()[2].size server:second->serverURL];
+    [self cancel:again deleteData:YES];
+}
+
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at
 /// once with PTTorrentStreamerErrorNoFileSelected and nothing is downloaded.
 - (void)testChoosingNoFileFailsBeforeDownloading {
