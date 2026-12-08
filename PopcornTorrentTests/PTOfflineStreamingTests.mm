@@ -649,6 +649,44 @@ static BOOL PTInternetTestsRequested(void) {
     [self cancel:again deleteData:YES];
 }
 
+/// The suspension detector: a late tick (the app was suspended, paused in the background)
+/// reopens the network; a stream running goes on, and gets new data from the peer afterwards.
+- (void)testASuspensionReopensTheNetworkAndTheStreamGoesOn {
+    PTTorrentsSession *session = [PTTorrentsSession sharedSession];
+    NSInteger const before = [session networkReopenCountForTesting];
+    XCTAssertFalse([session noteMainQueueTickAfterGapForTesting:5], @"an ordinary tick");
+    XCTAssertFalse([session noteMainQueueTickAfterGapForTesting:59]);
+    XCTAssertEqual([session networkReopenCountForTesting], before);
+
+    NSString *first = packFiles()[0].name;
+    NSString *second = packFiles()[2].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [self stream:gPublicMagnet directory:[self streamDirectory] result:result
+                                        choose:^int(NSArray<NSString *> *names) { return indexOfName(names, first); }];
+    [self waitFor:streamer result:result seconds:20];
+    XCTAssertTrue(result->ready, @"%@", result->error);
+
+    XCTAssertTrue([session noteMainQueueTickAfterGapForTesting:180], @"three minutes suspended");
+    XCTAssertEqual([session networkReopenCountForTesting], before + 1);
+    spin(0.5, nil);
+    [self checkServedBytesOf:first size:packFiles()[0].size server:result->serverURL];
+
+    // After the reopen, data still comes: the next file, never downloaded before.
+    auto next = std::make_shared<StreamResult>();
+    NSError *error = nil;
+    BOOL const switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        return indexOfName(names, second);
+    } readyToPlay:^(NSURL *serverURL, NSURL *fileURL) {
+        next->serverURL = serverURL;
+        next->ready = YES;
+    } failure:^(NSError *e) { next->error = e; } error:&error];
+    XCTAssertTrue(switched, @"%@", error);
+    [self waitFor:streamer result:next seconds:20];
+    XCTAssertTrue(next->ready, @"%@", next->error);
+    [self checkServedBytesOf:second size:packFiles()[2].size server:next->serverURL];
+    [self cancel:streamer deleteData:YES];
+}
+
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at
 /// once with PTTorrentStreamerErrorNoFileSelected and nothing is downloaded.
 - (void)testChoosingNoFileFailsBeforeDownloading {

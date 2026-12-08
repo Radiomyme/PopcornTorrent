@@ -218,6 +218,8 @@ static void PTRaiseOpenFilesLimit(void) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *deletionFolders; // the folder of a torrent removed with its files
 @property (nonatomic, strong, nullable) dispatch_queue_t alertsQueue;
 @property (nonatomic, getter=isAlertsLoopActive) BOOL alertsLoopActive;
+// How many times the network was reopened (suspension detector, tvOS wake): for the tests.
+@property (atomic) NSInteger networkReopenCount;
 
 
 @end
@@ -322,6 +324,27 @@ static void PTRaiseOpenFilesLimit(void) {
     [self reopenNetwork];
 }
 
+- (BOOL)noteMainQueueTickAfterGapForTesting:(NSTimeInterval)gap {
+    return [self noteMainQueueTickAfterGap:gap];
+}
+
+- (NSInteger)networkReopenCountForTesting {
+    return self.networkReopenCount;
+}
+
+/// A suspended app runs nothing: the 5 s tick of the suspension detector comes late, by the
+/// time it was suspended. A music app playing in the background is never suspended; paused, it
+/// is after some 30 s, its sockets may be gone, and a play from the lock screen wakes it in the
+/// background (no "did become active"): the network is reopened at the first tick after.
+static NSTimeInterval const PTSuspensionGapSeconds = 60;
+
+- (BOOL)noteMainQueueTickAfterGap:(NSTimeInterval)gap {
+    if (gap <= PTSuspensionGapSeconds) return NO;
+    NSLog(@"PopcornTorrent: the app was suspended for %.0f s, reopening the network", gap);
+    [self reopenNetwork];
+    return YES;
+}
+
 + (instancetype)sharedSession {
     static dispatch_once_t onceToken;
     static PTTorrentsSession *sharedSession;
@@ -338,6 +361,21 @@ static void PTRaiseOpenFilesLimit(void) {
         // re-announce, in the same session. (A new session per long background used to be
         // created here: the old one leaked, with its threads and sockets, and the streams and
         // downloads already running stayed on it, with the sockets that had stopped working.)
+        #if TARGET_OS_IOS || TARGET_OS_TV
+        // Suspension detector (see noteMainQueueTickAfterGap:): a main-queue tick every 5 s.
+        static dispatch_source_t suspensionTimer;
+        static CFAbsoluteTime lastTick;
+        lastTick = CFAbsoluteTimeGetCurrent();
+        suspensionTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(suspensionTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
+        dispatch_source_set_event_handler(suspensionTimer, ^{
+            CFAbsoluteTime const now = CFAbsoluteTimeGetCurrent();
+            [sharedSession noteMainQueueTickAfterGap:now - lastTick];
+            lastTick = now;
+        });
+        dispatch_resume(suspensionTimer);
+        #endif
+
         #if TARGET_OS_TV
         backgroundToken = [[NSNotificationCenter defaultCenter] addObserverForName: UIApplicationDidEnterBackgroundNotification
                                               object: nil
@@ -817,6 +855,7 @@ static void PTRaiseOpenFilesLimit(void) {
 
 - (void)reopenNetwork {
     if (_session == nullptr) return;
+    self.networkReopenCount += 1;
     // No listen socket (nor DHT), then the configured ones again: sockets are recreated even
     // when their address did not change (reopen_network_sockets keeps sockets that look the
     // same). Peer connections and torrents are kept.
