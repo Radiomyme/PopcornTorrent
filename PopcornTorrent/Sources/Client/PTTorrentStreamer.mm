@@ -47,6 +47,27 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     return present;
 }
 
+/// Audio profile: what a format may need from the end of its file at open.
+typedef NS_ENUM(NSInteger, PTAudioTail) {
+    PTAudioTailNone,     // FLAC, WAV, AIFF: nothing at the end
+    PTAudioTailPinned,   // MP3 (ID3v1), others: fetched first, not waited for
+    PTAudioTailRequired, // MP4 family: the moov may be at the end
+};
+
+/// How much of a track's start the audio profile waits for (whole pieces, at least one): about
+/// 5 s of CD-quality FLAC, 15 to 30 s of MP3. The player buffers further itself, through the
+/// HTTP server, which waits for missing pieces.
+static int64_t const kAudioReadyHeadBytes = 512 * 1024;
+/// The window ahead of the reader in the audio profile.
+static int64_t const kAudioWindowBytes = 8 * 1024 * 1024;
+
+static PTAudioTail PTAudioTailForFile(NSString *path) {
+    NSString *extension = path.pathExtension.lowercaseString;
+    if ([@[@"flac", @"wav", @"aif", @"aiff"] containsObject:extension]) return PTAudioTailNone;
+    if ([@[@"m4a", @"m4b", @"mp4", @"aac", @"alac", @"mov", @"caf"] containsObject:extension]) return PTAudioTailRequired;
+    return PTAudioTailPinned;
+}
+
 @implementation PTTorrentStreamer {
     BOOL _allowsBoundedStorage;
     int64_t _storageReserve;
@@ -79,6 +100,8 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     std::atomic<int64_t> _earlyFinishes;
     // Bytes per second, 0: none (downloadRateLimit).
     std::atomic<int> _downloadRateLimit;
+    // PTStreamProfile.
+    std::atomic<int> _streamProfile;
 }
 
 - (instancetype)init {
@@ -91,6 +114,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
         _noFileReported = false;
         _earlyFinishes = 0;
         _downloadRateLimit = 0;
+        _streamProfile = int(PTStreamProfileVideo);
         selectedFileIndex = -1;
         // Opt-in: bounded storage only works when the consumer releases what it read
         // (setConsumedBefore:), which an app has to do on purpose.
@@ -841,7 +865,18 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // download first pieces
     MIN_PIECES = (ti->files().file_size(file_index) * 0.03) / ti->piece_length();
     MIN_PIECES = std::max(1, std::min(MIN_PIECES, 20));
-    int const maxEndPieces = MIN_PIECES <= 6 ? 1 : 2;
+    int maxEndPieces = MIN_PIECES <= 6 ? 1 : 2;
+    BOOL const audio = !bounded && self.streamProfile == PTStreamProfileAudio;
+    PTAudioTail const audioTail = audio ? PTAudioTailForFile(filePath) : PTAudioTailRequired;
+    if (audio) {
+        // A track: a few seconds of audio before ready, not 3 % of the file; the tail only
+        // where the format may need it at open.
+        int64_t const pieceLength = ti->piece_length();
+        int64_t const headBytes = std::min<int64_t>(file_size, kAudioReadyHeadBytes);
+        int32_t const filePieces = std::max(1, int32_t((file_size + pieceLength - 1) / pieceLength));
+        MIN_PIECES = std::max(1, std::min<int>(filePieces, int((headBytes + pieceLength - 1) / pieceLength)));
+        maxEndPieces = audioTail == PTAudioTailRequired ? 1 : 0;
+    }
 
     ptbounded::StreamConfig config;
     config.geometry.fileOffset = ti->files().file_offset(file_index);
@@ -858,8 +893,9 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // top priority: at least kTailPinBytes in whole pieces (at most 10 pieces), never fewer
     // pieces than before. The stream still waits only for the last 1 or 2 of them, as before
     // (full mode: only those get deadlines; the rest come right after the head window).
-    int const tailPieces = ptbounded::tailPinPieces(config.geometry, bounded ? ptbounded::kTailPinPieces : maxEndPieces);
-    config.urgentTailPieces = bounded ? 0 : maxEndPieces;
+    int const tailPieces = audio ? (audioTail == PTAudioTailNone ? 0 : 1)
+                                 : ptbounded::tailPinPieces(config.geometry, bounded ? ptbounded::kTailPinPieces : maxEndPieces);
+    config.urgentTailPieces = bounded ? 0 : (audio ? tailPieces : maxEndPieces);
     if (bounded) {
         // A window of at least 32 MiB at top priority, fetched first by the sequential
         // picker. No libtorrent deadlines here: while time-critical pieces exist it keeps
@@ -885,6 +921,14 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
         int64_t const pieceLength = ti->piece_length();
         config.windowPieces = MIN_PIECES;
         config.topPriorityPieces = std::min(MIN_PIECES, std::max(2, int((8 * ptbounded::kMiB + pieceLength - 1) / pieceLength)));
+        if (audio) {
+            // The ready head is small: the window ahead of the reader still covers 8 MiB (a
+            // minute of FLAC). Only the head is at top priority: a whole window at top
+            // priority comes in no particular order, and the head waits for all of it.
+            int const window = std::max(MIN_PIECES, int((kAudioWindowBytes + pieceLength - 1) / pieceLength));
+            config.windowPieces = std::min(window, std::max(1, config.geometry.pieceCount()));
+            config.topPriorityPieces = std::min(MIN_PIECES, config.windowPieces);
+        }
         config.deadlineHorizonPieces = -1;
         config.lateAfterMs = 1000;
         config.tailPieces = tailPieces;
@@ -1144,6 +1188,16 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // Stop the finished torrent (no seeding); it is removed from the session at cancel.
     // A stream that joined a download's torrent leaves that to the download.
     if (!_guest) [self.session finishTorrent:self];
+}
+
+#pragma mark - Stream profile
+
+- (PTStreamProfile)streamProfile {
+    return PTStreamProfile(_streamProfile.load());
+}
+
+- (void)setStreamProfile:(PTStreamProfile)streamProfile {
+    _streamProfile = int(streamProfile);
 }
 
 #pragma mark - Files of the torrent (albums, packs)

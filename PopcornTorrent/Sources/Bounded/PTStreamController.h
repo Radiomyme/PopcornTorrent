@@ -46,7 +46,7 @@ struct StreamConfig {
     int topPriorityPieces = 0;           // full mode: the window pieces at priority 7 (0 = all)
     int lateAfterMs = 0;                 // full mode: a piece a reader waits for gets a deadline after
                                          // this long (0: at once)
-    int tailPieces = kTailPinPieces;     // pinned pieces at the end of the file
+    int tailPieces = kTailPinPieces;     // pinned pieces at the end of the file (full mode: 0, none)
     int urgentTailPieces = 0;            // full mode: only the last `urgentTailPieces` of them get
                                          // deadlines (the stream waits for those), 0 = all
     int deadlineFirstMs = 100;

@@ -86,6 +86,16 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
 };
 
 /**
+ What a stream plays, which sets how much of the file it waits for before it is ready (full storage mode; bounded mode keeps its own rules).
+ */
+typedef NS_ENUM(NSInteger, PTStreamProfile) {
+    /// Films: 3 % of the file ahead of the reader (1 to 20 pieces) and its last 1 or 2 pieces (MKV Cues, MP4 moov) before ready.
+    PTStreamProfileVideo = 0,
+    /// Music tracks (5 to 100 MB): ready once about 512 KiB of the start is on disk (whole pieces, at least one), an 8 MiB window at top priority. The tail only where the format may keep its index there: required for MP4 / M4A / M4B / AAC (moov), pinned but not waited for with MP3 (ID3v1), not pinned at all with FLAC, WAV, AIFF.
+    PTStreamProfileAudio = 1,
+};
+
+/**
  A class that streams magnet links or `.torrent` files to a `GCDWebServer`.
  */
 @interface PTTorrentStreamer : NSObject
@@ -104,6 +114,11 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
  Name of the folder, inside the download directory, that holds this stream's torrent data and resume data. `nil` (default): derived from the magnet link or the `.torrent` file (an MD5 of it), so the same torrent named by two different magnets gets two folders. Set it (to the info-hash, say) to find a torrent's data again whatever link names it: an app keeping a cache of torrents. Set it before starting the stream.
  */
 @property (atomic, copy, nullable) NSString *directoryName;
+
+/**
+ What this stream plays (`PTStreamProfileVideo` by default): how much of the file it waits for before `readyToPlay`. Set it before starting the stream; a file switch (`switchToFileWithSelection:`) uses it too.
+ */
+@property (atomic) PTStreamProfile streamProfile;
 
 /**
  Begins streaming of a torrent.

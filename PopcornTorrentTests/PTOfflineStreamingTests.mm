@@ -56,6 +56,9 @@ std::vector<PackFile> packFiles() {
         {@"Offline.Show.S01E01.1080p.mkv", 3 * kMiB + 123},
         {@"Offline.Show.S01E02.1080p.mkv", 2 * kMiB + 4567},
         {@"Offline Show S01E03 Épisode spécial.mkv", 1 * kMiB + 89},
+        // Tracks, for the audio profile: bigger than its 8 MiB window, so the tail is not in it.
+        {@"05 - Offline Track.flac", 12 * kMiB + 11},
+        {@"06 - Offline Track.m4a", 12 * kMiB + 7},
     };
 }
 
@@ -685,6 +688,52 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertTrue(next->ready, @"%@", next->error);
     [self checkServedBytesOf:second size:packFiles()[2].size server:next->serverURL];
     [self cancel:streamer deleteData:YES];
+}
+
+/// Starts `name` under a rate limit with `profile`; returns whether the file's last piece was on
+/// disk when the stream became ready (the tail waited for, or not).
+- (BOOL)lastPieceWasThereAtReadyFor:(NSString *)name profile:(PTStreamProfile)profile {
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:
+                                          [NSString stringWithFormat:@"%@-%ld", name.pathExtension, (long)profile]];
+    streamer.streamProfile = profile;
+    // Slow enough that the whole file is far from there when the head is.
+    streamer.downloadRateLimit = int(256 * kKiB);
+    __block BOOL lastPieceThere = NO;
+    __weak PTTorrentStreamer *weakStreamer = streamer;
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) {
+            lt::torrent_handle handle = weakStreamer.torrentHandle;
+            auto ti = handle.torrent_file();
+            int const index = indexOfName(weakStreamer.torrentFileNames, name);
+            lt::file_index_t const file(index);
+            lt::piece_index_t const last = ti->map_file(file, ti->files().file_size(file) - 1, 0).piece;
+            lastPieceThere = handle.have_piece(last);
+            result->serverURL = u;
+            result->ready = YES;
+        }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+    BOOL const complete = streamer.isFileComplete;
+    // Cancelled before any assertion: a stream left running would break the next tests.
+    [self cancel:streamer deleteData:YES];
+    XCTAssertTrue(result->ready, @"%@ ready: %@", name, result->error);
+    XCTAssertFalse(complete, @"%@: the file is not all there at ready (rate limit)", name);
+    return lastPieceThere;
+}
+
+/// The audio profile waits for the end of a track only where the format may need it at open.
+- (void)testAudioProfileWaitsForTheTailOnlyWhereTheFormatNeedsIt {
+    NSString *flac = packFiles()[3].name;
+    NSString *m4a = packFiles()[4].name;
+    XCTAssertFalse([self lastPieceWasThereAtReadyFor:flac profile:PTStreamProfileAudio],
+                   @"FLAC: ready from the start of the file, its end not waited for");
+    XCTAssertTrue([self lastPieceWasThereAtReadyFor:m4a profile:PTStreamProfileAudio],
+                  @"M4A: the moov may be at the end, waited for");
+    XCTAssertTrue([self lastPieceWasThereAtReadyFor:flac profile:PTStreamProfileVideo],
+                  @"the video profile always waits for the tail");
 }
 
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at

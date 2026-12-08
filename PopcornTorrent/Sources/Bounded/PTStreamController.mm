@@ -186,7 +186,8 @@ PinSet StreamController::pins() const {
     PinSet pins;
     FileGeometry const& geo = m_config.geometry;
     int32_t const tailFirst = std::max(geo.firstPiece(), geo.lastPiece() - std::max(1, m_config.tailPieces) + 1);
-    pins.tailStart = geo.pieceBegin(tailFirst);
+    // Full mode without a tail pin (tailPieces 0: an audio format that keeps nothing at its end).
+    pins.tailStart = (m_config.tailPieces <= 0 && !m_bounded.load()) ? -1 : geo.pieceBegin(tailFirst);
     if (m_bounded.load()) {
         pins.headEnd = m_headPinEnd.load();
         int64_t const parsedTail = m_parsedTailStart.load();
