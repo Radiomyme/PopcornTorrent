@@ -230,6 +230,8 @@ static void PTRaiseOpenFilesLimit(void) {
     int _torrentConnections;
     bool _dhtEnabled;
     int _minReconnectTime;
+    std::atomic<int> _uploadRateLimit;
+    std::atomic<bool> _uploadsAllowed;
     NSInteger _reopenGeneration;
 }
 
@@ -257,6 +259,7 @@ static void PTRaiseOpenFilesLimit(void) {
     settings_pack const pack = _session->get_settings();
     return @{
         @"connections_limit": @(pack.get_int(settings_pack::connections_limit)),
+        @"upload_rate_limit": @(pack.get_int(settings_pack::upload_rate_limit)),
         @"connection_speed": @(pack.get_int(settings_pack::connection_speed)),
         @"torrent_connect_boost": @(pack.get_int(settings_pack::torrent_connect_boost)),
         @"max_queued_disk_bytes": @(pack.get_int(settings_pack::max_queued_disk_bytes)),
@@ -318,6 +321,46 @@ static void PTRaiseOpenFilesLimit(void) {
 
 - (int)listenPort {
     return _session ? (int)_session->listen_port() : 0;
+}
+
+#pragma mark - Uploads
+
+// libtorrent's default number of upload slots (unchoke_slots_limit).
+static int const kDefaultUploadSlots = 8;
+// libtorrent's default number of pieces a choked peer may still download (allowed_fast_set_size).
+static int const kDefaultAllowedFastSetSize = 5;
+
+- (int)uploadRateLimit {
+    return _uploadRateLimit.load();
+}
+
+- (void)setUploadRateLimit:(int)limit {
+    _uploadRateLimit = std::max(0, limit);
+    if (_session == nullptr) return;
+    settings_pack pack;
+    pack.set_int(settings_pack::upload_rate_limit, _uploadRateLimit.load());
+    _session->apply_settings(pack);
+}
+
+- (BOOL)uploadsAllowed {
+    return _uploadsAllowed.load();
+}
+
+- (void)setUploadsAllowed:(BOOL)allowed {
+    _uploadsAllowed = allowed;
+    if (_session == nullptr) return;
+    settings_pack pack;
+    // 0 slots: the choker unchokes nobody, an interested peer is not unchoked on arrival,
+    // and there is no optimistic unchoke (session_impl::recalculate_optimistic_unchoke_slots).
+    pack.set_int(settings_pack::unchoke_slots_limit, allowed ? kDefaultUploadSlots : 0);
+    // Nor the "allowed fast" pieces of the fast extension, which a choked peer may download.
+    pack.set_int(settings_pack::allowed_fast_set_size, allowed ? kDefaultAllowedFastSetSize : 0);
+    _session->apply_settings(pack);
+    // Peers on the local network (and loopback) ignore upload slots by default: not while
+    // uploads are not allowed.
+    peer_class_info local = _session->get_peer_class(session::local_peer_class_id);
+    local.ignore_unchoke_slots = allowed;
+    _session->set_peer_class(session::local_peer_class_id, local);
 }
 
 - (void)reopenNetworkForTesting {
@@ -407,6 +450,8 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
     self.deletionGroups = [@{} mutableCopy];
     self.deferredDefaultTrackers = [NSMutableSet set];
     self.deletionFolders = [@{} mutableCopy];
+    _uploadRateLimit = 0;
+    _uploadsAllowed = true;
     [self setupSession];
     [self setupAlertLoop];
     return self;

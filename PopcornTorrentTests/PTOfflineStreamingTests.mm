@@ -173,6 +173,53 @@ struct StreamResult {
 
 @end
 
+/// A localhost-only leecher (its own libtorrent session) that connects to one peer only.
+@interface PTOfflineLeecher : NSObject
+- (void)leechTorrent:(NSString *)torrentPath savePath:(NSString *)savePath fromPort:(int)port;
+- (int64_t)downloadedBytes;
+@end
+
+@implementation PTOfflineLeecher {
+    std::unique_ptr<lt::session> _session;
+    lt::torrent_handle _handle;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        lt::settings_pack pack;
+        pack.set_str(lt::settings_pack::listen_interfaces, "127.0.0.1:0");
+        pack.set_bool(lt::settings_pack::enable_dht, false);
+        pack.set_bool(lt::settings_pack::enable_lsd, false);
+        pack.set_bool(lt::settings_pack::enable_upnp, false);
+        pack.set_bool(lt::settings_pack::enable_natpmp, false);
+        pack.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+        pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
+        pack.set_int(lt::settings_pack::alert_mask, 0);
+        _session.reset(new lt::session(lt::session_params(std::move(pack))));
+    }
+    return self;
+}
+
+- (void)leechTorrent:(NSString *)torrentPath savePath:(NSString *)savePath fromPort:(int)port {
+    lt::add_torrent_params params;
+    params.ti = std::make_shared<lt::torrent_info>(std::string(torrentPath.fileSystemRepresentation));
+    params.save_path = savePath.fileSystemRepresentation;
+    params.flags &= ~lt::torrent_flags::auto_managed;
+    params.flags &= ~lt::torrent_flags::paused;
+    _handle = _session->add_torrent(params);
+    _handle.connect_peer(lt::tcp::endpoint(lt::make_address("127.0.0.1"), std::uint16_t(port)));
+}
+
+- (int64_t)downloadedBytes {
+    return _handle.is_valid() ? _handle.status().total_payload_download : 0;
+}
+
+- (void)dealloc {
+    _session.reset();
+}
+
+@end
+
 @interface PTOfflineStreamingTests : XCTestCase
 @end
 
@@ -734,6 +781,57 @@ static BOOL PTInternetTestsRequested(void) {
                   @"M4A: the moov may be at the end, waited for");
     XCTAssertTrue([self lastPieceWasThereAtReadyFor:flac profile:PTStreamProfileVideo],
                   @"the video profile always waits for the tail");
+}
+
+/// With uploads not allowed (cellular), a peer that connects gets nothing from the session
+/// while the stream downloads; allowed again, a peer gets data.
+- (void)testUploadsNotAllowedSendNothingAndTheStreamGoesOn {
+    NSString *name = packFiles()[3].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"uploads"];
+    streamer.streamProfile = PTStreamProfileAudio;
+    // Slow: the torrent is still downloading (not paused as finished) during the whole test.
+    streamer.downloadRateLimit = int(384 * kKiB);
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+
+    PTTorrentsSession *session = [PTTorrentsSession sharedSession];
+    int const port = session.listenPort;
+    session.uploadsAllowed = NO;
+    PTOfflineLeecher *refused = [[PTOfflineLeecher alloc] init];
+    [refused leechTorrent:gPrivateTorrent savePath:[gWork stringByAppendingPathComponent:@"leecher-refused"] fromPort:port];
+    int64_t const before = lt::torrent_handle(streamer.torrentHandle).status().total_wanted_done;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:6]];
+    int64_t const refusedBytes = [refused downloadedBytes];
+    int64_t const after = lt::torrent_handle(streamer.torrentHandle).status().total_wanted_done;
+
+    session.uploadsAllowed = YES;
+    PTOfflineLeecher *served = [[PTOfflineLeecher alloc] init];
+    [served leechTorrent:gPrivateTorrent savePath:[gWork stringByAppendingPathComponent:@"leecher-served"] fromPort:port];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while ([served downloadedBytes] == 0 && deadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    }
+    int64_t const servedBytes = [served downloadedBytes];
+    BOOL const complete = streamer.isFileComplete;
+    [self cancel:streamer deleteData:YES];
+    refused = nil;
+    served = nil;
+
+    XCTAssertTrue(result->ready, @"ready: %@", result->error);
+    XCTAssertEqual(refusedBytes, 0, @"no data sent while uploads are not allowed");
+    XCTAssertGreaterThan(after, before, @"the stream downloads meanwhile");
+    XCTAssertFalse(complete, @"still downloading when the second peer came (rate limit)");
+    XCTAssertGreaterThan(servedBytes, 0, @"data sent once uploads are allowed again");
+
+    session.uploadRateLimit = int(32 * kKiB);
+    XCTAssertEqualObjects(session.networkSettingsForTesting[@"upload_rate_limit"], @(32 * kKiB));
+    session.uploadRateLimit = 0;
+    XCTAssertEqualObjects(session.networkSettingsForTesting[@"upload_rate_limit"], @0);
 }
 
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at
