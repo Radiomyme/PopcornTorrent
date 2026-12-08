@@ -563,6 +563,49 @@ static BOOL PTInternetTestsRequested(void) {
     [self cancel:again deleteData:YES];
 }
 
+/// A playlist's next track from another torrent, prepared while the current one plays: two
+/// streams of two torrents run side by side, each with its own server, the prepared one under a
+/// rate limit lifted when it becomes the one played.
+- (void)testTwoTorrentsStreamSideBySide {
+    NSString *playing = packFiles()[0].name;
+    NSString *upcoming = packFiles()[1].name;
+    auto current = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [self stream:gPrivateTorrent directory:[self streamDirectory] result:current
+                                        choose:^int(NSArray<NSString *> *names) { return indexOfName(names, playing); }];
+    [self waitFor:streamer result:current seconds:20];
+    XCTAssertTrue(current->ready, @"%@", current->error);
+
+    auto prepared = std::make_shared<StreamResult>();
+    PTTorrentStreamer *next = [[PTTorrentStreamer alloc] init];
+    next.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"next"];
+    next.downloadRateLimit = 256 * kKiB;
+    [next startStreamingFromMultiTorrentFileOrMagnetLink:gPublicMagnet
+        progress:^(PTTorrentStatus status) {}
+        readyToPlay:^(NSURL *serverURL, NSURL *fileURL) {
+            prepared->serverURL = serverURL;
+            prepared->fileURL = fileURL;
+            prepared->ready = YES;
+        }
+        failure:^(NSError *error) { prepared->error = error; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, upcoming); }];
+    XCTAssertEqual(next.torrentHandle.download_limit(), int(256 * kKiB), @"the limit is applied when the torrent is added");
+    [self waitFor:next result:prepared seconds:20];
+    XCTAssertTrue(prepared->ready, @"the prepared stream gets ready next to the one playing: %@", prepared->error);
+    XCTAssertFalse(streamer.torrentHandle.info_hash() == next.torrentHandle.info_hash(), @"two torrents");
+    XCTAssertNotEqualObjects(current->serverURL.port, prepared->serverURL.port, @"one server each");
+
+    // Both serve their own file at the same time.
+    [self checkServedBytesOf:playing size:packFiles()[0].size server:current->serverURL];
+    [self checkServedBytesOf:upcoming size:packFiles()[1].size server:prepared->serverURL];
+
+    // The prepared stream becomes the one played: no limit any more; the other one stops.
+    next.downloadRateLimit = 0;
+    XCTAssertEqual(next.torrentHandle.download_limit(), 0);
+    [self cancel:streamer deleteData:YES];
+    [self checkServedBytesOf:upcoming size:packFiles()[1].size server:prepared->serverURL];
+    [self cancel:next deleteData:YES];
+}
+
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at
 /// once with PTTorrentStreamerErrorNoFileSelected and nothing is downloaded.
 - (void)testChoosingNoFileFailsBeforeDownloading {

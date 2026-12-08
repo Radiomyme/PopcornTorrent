@@ -148,6 +148,11 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
 - (void)prefetchFileAtIndex:(int)index;
 
 /**
+ Download rate limit of this stream's torrent, in bytes per second; 0 (default) for none. Can be set before the start (applied when the torrent is added) or at any time while it runs. For a stream prepared ahead of time (the next track of a playlist, from another torrent) next to the one playing: lift it (0) when it becomes the stream played. Ignored by a stream that joined a download's torrent.
+ */
+@property (atomic) int downloadRateLimit;
+
+/**
  The torrent's files (their paths inside it) once the metadata is known, else an empty array.
  */
 @property (nonatomic, readonly) NSArray<NSString *> *torrentFileNames;

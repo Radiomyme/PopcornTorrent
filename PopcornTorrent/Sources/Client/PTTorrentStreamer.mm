@@ -77,6 +77,8 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // Full mode: libtorrent's "finished" alerts that came with pieces of the file missing
     // (torrentFinishedAlert:), for storageStatistics.
     std::atomic<int64_t> _earlyFinishes;
+    // Bytes per second, 0: none (downloadRateLimit).
+    std::atomic<int> _downloadRateLimit;
 }
 
 - (instancetype)init {
@@ -88,6 +90,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
         _monitorLoopGeneration = 0;
         _noFileReported = false;
         _earlyFinishes = 0;
+        _downloadRateLimit = 0;
         selectedFileIndex = -1;
         // Opt-in: bounded storage only works when the consumer releases what it read
         // (setConsumedBefore:), which an app has to do on purpose.
@@ -277,6 +280,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     std::atomic_store(&_controller, controller);
     tp.extensions.push_back(ptbounded::makeStreamPluginFactory(controller));
 
+    tp.download_limit = std::max(0, _downloadRateLimit.load());
     NSError *error;
     _torrentHandle = [self.session addTorrent:self params:tp error:&error];
 
@@ -1170,6 +1174,17 @@ static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<
 
 - (int)streamedFileIndex {
     return selectedFileIndex;
+}
+
+- (int)downloadRateLimit {
+    return _downloadRateLimit.load();
+}
+
+- (void)setDownloadRateLimit:(int)limit {
+    _downloadRateLimit = std::max(0, limit);
+    torrent_handle th = _torrentHandle;
+    // A guest's torrent is its owner's: its limit is not ours to change.
+    if (!_guest && th.is_valid()) th.set_download_limit(std::max(0, limit));
 }
 
 - (BOOL)switchToFileWithSelection:(PTTorrentStreamerSelection)selection
