@@ -19,6 +19,7 @@
 #import <XCTest/XCTest.h>
 #import <Foundation/Foundation.h>
 #import "PTTorrentStreamer.h"
+#import "PTSize.h"
 #import "PTTorrentStreamer+Protected.h"
 #import "PTTorrentsSession.h"
 #import "PTTorrentsSession+Testing.h"
@@ -420,6 +421,145 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertEqualObjects(nfc(second->fileURL.lastPathComponent), nfc(wanted));
     XCTAssertLessThan([gSeeder uploadedBytes] - uploadedBefore, 64 * kKiB, @"nothing downloaded again");
     [self checkServedBytesOf:wanted size:packFiles()[0].size server:second->serverURL];
+    [self cancel:again deleteData:YES];
+}
+
+/// An album's next track: the stream switches to another file of the same torrent in place,
+/// same torrent handle (no second add, no metadata again), and serves the new file's bytes.
+- (void)testSwitchingToAnotherFileKeepsTheTorrent {
+    NSString *first = packFiles()[0].name;
+    NSString *second = packFiles()[1].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [self stream:gPublicMagnet directory:[self streamDirectory] result:result
+                                        choose:^int(NSArray<NSString *> *names) { return indexOfName(names, first); }];
+    [self waitFor:streamer result:result seconds:20];
+    XCTAssertTrue(result->ready, @"first file ready: %@", result->error);
+    XCTAssertEqual(streamer.torrentFileNames.count, packFiles().size());
+    XCTAssertEqual(streamer.streamedFileIndex, indexOfName(streamer.torrentFileNames, first));
+    lt::sha1_hash const hash = streamer.torrentHandle.info_hash();
+
+    // A selection that picks nothing: refused, the first file goes on streaming.
+    NSError *error = nil;
+    BOOL switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        return PTTorrentStreamerNoFileIndex;
+    } readyToPlay:^(NSURL *u, NSURL *f) {} failure:nil error:&error];
+    XCTAssertFalse(switched);
+    XCTAssertEqual(error.code, PTTorrentStreamerErrorNoFileSelected);
+    [self checkServedBytesOf:first size:packFiles()[0].size server:result->serverURL];
+
+    auto next = std::make_shared<StreamResult>();
+    switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        next->names = names;
+        return indexOfName(names, second);
+    } readyToPlay:^(NSURL *serverURL, NSURL *fileURL) {
+        next->serverURL = serverURL;
+        next->fileURL = fileURL;
+        next->ready = YES;
+    } failure:^(NSError *e) { next->error = e; } error:&error];
+    XCTAssertTrue(switched, @"%@", error);
+    [self waitFor:streamer result:next seconds:20];
+    XCTAssertNil(next->error, @"failure: %@", next->error);
+    XCTAssertTrue(next->ready, @"second file ready within 20 s");
+    XCTAssertTrue(streamer.torrentHandle.is_valid());
+    XCTAssertTrue(streamer.torrentHandle.info_hash() == hash, @"the same torrent, not added again");
+    XCTAssertEqual(next->names.count, packFiles().size());
+    XCTAssertEqualObjects(nfc(next->fileURL.lastPathComponent), nfc(second));
+    XCTAssertEqualObjects(nfc(streamer.fileName.lastPathComponent), nfc(second));
+    XCTAssertEqual(streamer.fileSize.longLongValue, packFiles()[1].size);
+    [self checkServedBytesOf:second size:packFiles()[1].size server:next->serverURL];
+
+    // And back to the first track: its data is still on disk.
+    auto back = std::make_shared<StreamResult>();
+    switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        return indexOfName(names, first);
+    } readyToPlay:^(NSURL *serverURL, NSURL *fileURL) {
+        back->serverURL = serverURL;
+        back->ready = YES;
+    } failure:^(NSError *e) { back->error = e; } error:&error];
+    XCTAssertTrue(switched, @"%@", error);
+    [self waitFor:streamer result:back seconds:20];
+    XCTAssertTrue(back->ready, @"first file ready again: %@", back->error);
+    [self checkServedBytesOf:first size:packFiles()[0].size server:back->serverURL];
+    [self cancel:streamer deleteData:YES];
+}
+
+/// The next track prefetched while the current one plays: its file fills in on disk (the real
+/// file, not libtorrent's part file), and the switch to it is ready from that data.
+- (void)testPrefetchedFileIsOnDiskForTheSwitch {
+    NSString *current = packFiles()[2].name;
+    NSString *upcoming = packFiles()[0].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [self stream:gPublicMagnet directory:[self streamDirectory] result:result
+                                        choose:^int(NSArray<NSString *> *names) { return indexOfName(names, current); }];
+    [self waitFor:streamer result:result seconds:20];
+    XCTAssertTrue(result->ready, @"%@", result->error);
+    int const upcomingIndex = indexOfName(streamer.torrentFileNames, upcoming);
+    [streamer prefetchFileAtIndex:upcomingIndex];
+
+    NSString *upcomingPath = [streamer.savePath stringByAppendingPathComponent:streamer.torrentFileNames[upcomingIndex]];
+    int const port = gSeeder.port;
+    __block NSData *onDisk = nil;
+    spin(20, ^BOOL {
+        lt::torrent_handle handle = streamer.torrentHandle;
+        if (handle.is_valid() && handle.status().num_peers == 0) handle.connect_peer(loopback(port));
+        handle.flush_cache();
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:upcomingPath];
+        onDisk = [file readDataOfLength:(NSUInteger)(64 * kKiB)];
+        [file closeFile];
+        return [onDisk isEqualToData:[self sourceBytesOf:upcoming offset:0 length:64 * kKiB]];
+    });
+    XCTAssertEqualObjects(onDisk, [self sourceBytesOf:upcoming offset:0 length:64 * kKiB],
+                          @"the prefetched file's start is in the file itself");
+
+    auto next = std::make_shared<StreamResult>();
+    NSError *error = nil;
+    BOOL const switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        return indexOfName(names, upcoming);
+    } readyToPlay:^(NSURL *serverURL, NSURL *fileURL) {
+        next->serverURL = serverURL;
+        next->ready = YES;
+    } failure:^(NSError *e) { next->error = e; } error:&error];
+    XCTAssertTrue(switched, @"%@", error);
+    [self waitFor:streamer result:next seconds:20];
+    XCTAssertTrue(next->ready, @"%@", next->error);
+    [self checkServedBytesOf:upcoming size:packFiles()[0].size server:next->serverURL];
+    [self cancel:streamer deleteData:YES];
+}
+
+/// A magnet stopped without deleting keeps its metadata in the resume data: started again with
+/// no peer at all, it knows its files at once and is ready from the data on disk.
+- (void)testAMagnetStartedAgainKeepsItsMetadata {
+    NSString *directory = [self streamDirectory];
+    NSString *wanted = packFiles()[1].name;
+    int (^choose)(NSArray<NSString *> *) = ^int(NSArray<NSString *> *names) { return indexOfName(names, wanted); };
+
+    auto first = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [self stream:gPublicMagnet directory:directory result:first choose:choose];
+    [self waitFor:streamer result:first seconds:20];
+    XCTAssertTrue(first->ready, @"%@", first->error);
+    spin(10, ^BOOL { return streamer.isFileComplete; });
+    XCTAssertTrue(streamer.isFileComplete);
+    NSString *resumeFile = [streamer.savePath stringByAppendingPathComponent:@"resumeData.fastresume"];
+    [self cancel:streamer deleteData:NO];
+    spin(5, ^BOOL { return [[NSFileManager defaultManager] fileExistsAtPath:resumeFile]; });
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:resumeFile], @"resume data written");
+    // The seeder may reconnect by itself and hand the metadata over: check the file itself.
+    NSData *resume = [NSData dataWithContentsOfFile:resumeFile];
+    lt::error_code ec;
+    lt::add_torrent_params const resumed = lt::read_resume_data(
+        lt::span<char const>(static_cast<char const *>(resume.bytes), (std::ptrdiff_t)resume.length), ec);
+    XCTAssertFalse(ec, @"%s", ec.message().c_str());
+    XCTAssertTrue(resumed.ti && resumed.ti->is_valid(), @"the resume data holds the torrent's metadata");
+    XCTAssertEqual(resumed.ti ? resumed.ti->num_files() : 0, (int)packFiles().size());
+
+    auto second = std::make_shared<StreamResult>();
+    PTTorrentStreamer *again = [self stream:gPublicMagnet directory:directory result:second choose:choose];
+    // No connect_peer: without the metadata in the resume data this would never get ready.
+    spin(15, ^BOOL { return second->ready || second->error != nil; });
+    XCTAssertNil(second->error, @"failure: %@", second->error);
+    XCTAssertTrue(again.hasMetadata, @"the metadata came from the resume data");
+    XCTAssertTrue(second->ready, @"ready from the data on disk, without a peer");
+    [self checkServedBytesOf:wanted size:packFiles()[1].size server:second->serverURL];
     [self cancel:again deleteData:YES];
 }
 

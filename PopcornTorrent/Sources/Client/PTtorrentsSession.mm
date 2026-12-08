@@ -867,7 +867,7 @@ static void PTRaiseOpenFilesLimit(void) {
     // Not auto-managed any more, or libtorrent's auto-manager would resume it and seed in the background.
     torrent.unset_flags(torrent_flags::auto_managed);
     if (torrent.need_save_resume_data()) {
-        torrent.save_resume_data();
+        torrent.save_resume_data(torrent_handle::save_info_dict);
     }
     torrent.flush_cache();
     torrent.pause(torrent_handle::graceful_pause);
@@ -918,7 +918,7 @@ static void PTRaiseOpenFilesLimit(void) {
     }
     
     if (saveResumeData && !deleteFiles && torrent.need_save_resume_data()) {
-        torrent.save_resume_data();
+        torrent.save_resume_data(torrent_handle::save_info_dict);
     }
     torrent.flush_cache();
     

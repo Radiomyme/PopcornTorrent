@@ -989,8 +989,12 @@ void StreamController::applyPriorities(lt::torrent& torrent, std::vector<uint8_t
     }
     if (changed.empty()) return;
     if (changed.size() > 64) {
+        // The other pieces keep their priorities: other files of the torrent may be wanted
+        // too (an album's previous track, a prefetched next one).
         int const pieceCount = torrent.torrent_file().num_pieces();
-        lt::aux::vector<lt::download_priority_t, lt::piece_index_t> all(size_t(pieceCount), lt::dont_download);
+        lt::aux::vector<lt::download_priority_t, lt::piece_index_t> all;
+        torrent.piece_priorities(&all);
+        if (all.size() != size_t(pieceCount)) all.assign(size_t(pieceCount), lt::dont_download);
         for (int32_t i = 0; i < m_count; ++i) {
             all[lt::piece_index_t(m_first + i)] = lt::download_priority_t(priorities[size_t(i)]);
         }
