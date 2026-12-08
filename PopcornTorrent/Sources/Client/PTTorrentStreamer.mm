@@ -1337,6 +1337,71 @@ static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<
     }
 }
 
+static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
+
+- (void)fetchFileAtIndex:(int)index timeout:(NSTimeInterval)timeout completion:(void (^)(NSData * _Nullable data))completion {
+    void (^done)(NSData *) = ^(NSData *data) { dispatch_async(dispatch_get_main_queue(), ^{ completion(data); }); };
+    if (_guest || !_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull) return done(nil);
+    torrent_handle th = _torrentHandle;
+    auto ti = th.torrent_file();
+    if (!ti || index < 0 || index >= ti->num_files()) return done(nil);
+    file_index_t const file(index);
+    int64_t const size = ti->files().file_size(file);
+    if (size > kFetchedFileMaxBytes) return done(nil);
+    NSString *path = [self.savePath stringByAppendingPathComponent:
+                      [NSString stringWithUTF8String:ti->files().file_path(file).c_str()]];
+    if (size == 0) return done([NSData data]);
+
+    if (index != selectedFileIndex) {
+        auto filePriorities = th.get_file_priorities();
+        if (size_t(index) < filePriorities.size() && filePriorities[size_t(index)] != top_priority) {
+            filePriorities[size_t(index)] = top_priority;
+            th.prioritize_files(filePriorities);
+            if (_isFinished) {
+                _isFinished = false;
+                [self.session retryDroppedPeersSoon];
+                [self updateAndMonitorTorrentProgress];
+            }
+        }
+    }
+    piece_index_t const first = ti->map_file(file, 0, 0).piece;
+    piece_index_t const last = ti->map_file(file, size - 1, 0).piece;
+    // Its first and last pieces may be the streamed file's too, under the stream controller's
+    // priorities (low beyond its window): a deadline makes them urgent whatever their
+    // priority. The controller only resets the deadlines it set, and libtorrent drops one
+    // once its piece is in; a timeout resets those still there.
+    for (piece_index_t piece = first; piece <= last; ++piece) {
+        if (!th.have_piece(piece)) th.set_piece_deadline(piece, 0, {});
+    }
+
+    // Polled: a few pieces at most, and no alert to wire for one file.
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        torrent_handle const handle = strongSelf ? strongSelf.torrentHandle : torrent_handle();
+        if (!strongSelf || !handle.is_valid() || !(handle == th) || deadline.timeIntervalSinceNow < 0) {
+            dispatch_source_cancel(timer);
+            if (th.is_valid()) {
+                for (piece_index_t piece = first; piece <= last; ++piece) {
+                    if (!th.have_piece(piece)) th.reset_piece_deadline(piece);
+                }
+            }
+            return done(nil);
+        }
+        for (piece_index_t piece = first; piece <= last; ++piece) {
+            if (!handle.have_piece(piece)) return;
+        }
+        dispatch_source_cancel(timer);
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        done(data.length == (NSUInteger)size ? data : nil);
+    });
+    dispatch_resume(timer);
+}
+
 #pragma mark - Shared torrents
 
 - (BOOL)isGuest {

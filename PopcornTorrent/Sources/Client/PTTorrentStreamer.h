@@ -168,6 +168,15 @@ typedef NS_ENUM(NSInteger, PTStreamProfile) {
 - (void)prefetchFileAtIndex:(int)index;
 
 /**
+ Downloads a small file of the torrent at top priority, next to the stream (an album's CUE sheet, read before the image it describes is played), and hands over its bytes once all its pieces are verified. The completion runs on the main queue, with nil: before the metadata, in bounded mode, for an index out of range, a file over 4 MiB, after `timeout` seconds or a cancel. The file itself may be the streamed one.
+
+ @param index       The file, an index in the list the selection block got (`torrentFileNames`).
+ @param timeout     Seconds to wait for it.
+ @param completion  Its bytes, or nil.
+ */
+- (void)fetchFileAtIndex:(int)index timeout:(NSTimeInterval)timeout completion:(void (^)(NSData * _Nullable data))completion;
+
+/**
  Download rate limit of this stream's torrent, in bytes per second; 0 (default) for none. Can be set before the start (applied when the torrent is added) or at any time while it runs. For a stream prepared ahead of time (the next track of a playlist, from another torrent) next to the one playing: lift it (0) when it becomes the stream played. Ignored by a stream that joined a download's torrent.
  */
 @property (atomic) int downloadRateLimit;

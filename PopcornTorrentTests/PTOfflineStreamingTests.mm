@@ -59,6 +59,8 @@ std::vector<PackFile> packFiles() {
         // Tracks, for the audio profile: bigger than its 8 MiB window, so the tail is not in it.
         {@"05 - Offline Track.flac", 12 * kMiB + 11},
         {@"06 - Offline Track.m4a", 12 * kMiB + 7},
+        // An album's CUE sheet: a small file fetched next to a stream.
+        {@"Offline Album.cue", 1789},
     };
 }
 
@@ -832,6 +834,45 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertEqualObjects(session.networkSettingsForTesting[@"upload_rate_limit"], @(32 * kKiB));
     session.uploadRateLimit = 0;
     XCTAssertEqualObjects(session.networkSettingsForTesting[@"upload_rate_limit"], @0);
+}
+
+/// A small file of the torrent (a CUE sheet) is fetched next to the stream, at once, with
+/// its exact bytes.
+- (void)testASmallFileIsFetchedNextToTheStream {
+    NSString *name = packFiles()[3].name;
+    NSString *cue = packFiles()[5].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"fetch"];
+    streamer.streamProfile = PTStreamProfileAudio;
+    streamer.downloadRateLimit = int(256 * kKiB);
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+
+    __block NSData *fetched = nil;
+    __block BOOL called = NO;
+    NSDate *start = [NSDate date];
+    [streamer fetchFileAtIndex:indexOfName(streamer.torrentFileNames, cue) timeout:15 completion:^(NSData *data) {
+        fetched = data;
+        called = YES;
+    }];
+    spin(20, ^BOOL { return called; });
+    NSTimeInterval const took = -start.timeIntervalSinceNow;
+    __block BOOL outOfRange = NO;
+    [streamer fetchFileAtIndex:999 timeout:1 completion:^(NSData *data) { outOfRange = data == nil; }];
+    spin(3, ^BOOL { return outOfRange; });
+    BOOL const complete = streamer.isFileComplete;
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertTrue(result->ready, @"ready: %@", result->error);
+    NSData *expected = [NSData dataWithContentsOfFile:[gPackDir stringByAppendingPathComponent:cue]];
+    XCTAssertEqualObjects(fetched, expected, @"the CUE sheet's exact bytes");
+    XCTAssertLessThan(took, 5, @"at top priority, not behind the stream's window");
+    XCTAssertFalse(complete, @"the stream still downloads (rate limit)");
+    XCTAssertTrue(outOfRange, @"an index out of range: nil");
 }
 
 /// A pack without the episode wanted: the selection chooses no file, the stream fails at
