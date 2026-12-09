@@ -102,13 +102,13 @@ namespace libtorrent {
 				(t.get()->*f)(std::move(a)...);
 #ifndef BOOST_NO_EXCEPTIONS
 			} catch (system_error const& e) {
-				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(m_torrent)
+				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(t)
 					, e.code(), e.what());
 			} catch (std::exception const& e) {
-				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(m_torrent)
+				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(t)
 					, error_code(), e.what());
 			} catch (...) {
-				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(m_torrent)
+				ses.alerts().emplace_alert<torrent_error_alert>(torrent_handle(t)
 					, error_code(), "unknown error");
 			}
 #endif
@@ -487,7 +487,7 @@ namespace libtorrent {
 		aux::vector<download_priority_t, piece_index_t> ret;
 		auto retp = &ret;
 		sync_call(&torrent::piece_priorities, retp);
-		return std::move(ret);
+		return TORRENT_RVO(ret);
 	}
 
 #if TORRENT_ABI_VERSION == 1
@@ -543,7 +543,7 @@ namespace libtorrent {
 		aux::vector<download_priority_t, file_index_t> ret;
 		auto retp = &ret;
 		sync_call(&torrent::file_priorities, retp);
-		return std::move(ret);
+		return TORRENT_RVO(ret);
 	}
 
 #if TORRENT_ABI_VERSION == 1
