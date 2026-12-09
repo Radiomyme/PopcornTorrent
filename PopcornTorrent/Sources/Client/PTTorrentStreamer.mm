@@ -1329,12 +1329,32 @@ static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<
     if (size_t(index) >= filePriorities.size() || filePriorities[size_t(index)] != dont_download) return;
     filePriorities[size_t(index)] = low_priority;
     th.prioritize_files(filePriorities);
-    // Seeds dropped by a finished torrent come back for the new wanted pieces.
-    if (_isFinished) {
-        _isFinished = false;
-        [self.session retryDroppedPeersSoon];
-        [self updateAndMonitorTorrentProgress];
+    [self wakeForNewlyWantedPieces];
+}
+
+/// A file newly wanted from a finished torrent: finishTorrent: paused it (no seeding), so it
+/// resumes, and the seeds it dropped come back for the new pieces.
+static bool ti_is_private(torrent_handle const& th) {
+    auto ti = th.torrent_file();
+    return ti && ti->priv();
+}
+
+- (void)wakeForNewlyWantedPieces {
+    torrent_handle th = _torrentHandle;
+    bool const paused = th.is_valid() && ((th.flags() & torrent_flags::paused));
+    if (!_isFinished && !paused) return;
+    _isFinished = false;
+    // Its seeds were counted out of its connect candidates when it finished: one connection
+    // attempt at the next plan counts them in again (as after an early finish).
+    if (auto controller = [self controller]) controller->noteEarlyFinish();
+    if (paused) {
+        th.resume();
+        // Peers again from the trackers and the DHT: the seeds it had are gone.
+        th.force_reannounce(0, -1, torrent_handle::ignore_min_interval);
+        if (!ti_is_private(th)) th.force_dht_announce();
     }
+    [self.session retryDroppedPeersSoon];
+    [self updateAndMonitorTorrentProgress];
 }
 
 static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
@@ -1357,11 +1377,7 @@ static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
         if (size_t(index) < filePriorities.size() && filePriorities[size_t(index)] != top_priority) {
             filePriorities[size_t(index)] = top_priority;
             th.prioritize_files(filePriorities);
-            if (_isFinished) {
-                _isFinished = false;
-                [self.session retryDroppedPeersSoon];
-                [self updateAndMonitorTorrentProgress];
-            }
+            [self wakeForNewlyWantedPieces];
         }
     }
     piece_index_t const first = ti->map_file(file, 0, 0).piece;

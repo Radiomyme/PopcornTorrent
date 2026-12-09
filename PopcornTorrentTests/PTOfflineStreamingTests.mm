@@ -865,6 +865,35 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertNil(outOfRange);
 }
 
+/// A torrent whose streamed file is complete is paused (finishTorrent:, no seeding): a file
+/// prefetched then still downloads.
+- (void)testPrefetchOnAFinishedTorrentDownloads {
+    NSString *name = packFiles()[0].name;
+    NSString *next = packFiles()[2].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"finished"];
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+    spin(30, ^BOOL { return streamer.isFileComplete; });
+    // Let the progress monitor see the torrent finished and pause it.
+    spin(5, ^BOOL { return lt::torrent_handle(streamer.torrentHandle).status().flags & lt::torrent_flags::paused ? YES : NO; });
+    BOOL const paused = (lt::torrent_handle(streamer.torrentHandle).status().flags & lt::torrent_flags::paused) ? YES : NO;
+    int const nextIndex = indexOfName(streamer.torrentFileNames, next);
+    [streamer prefetchFileAtIndex:nextIndex];
+    // No connect_peer: the seed the finish dropped must be connected again by the engine.
+    __block NSURL *local = nil;
+    spin(30, ^BOOL { local = [streamer localURLOfCompleteFileAtIndex:nextIndex]; return local != nil; });
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertTrue(result->ready, @"ready: %@", result->error);
+    XCTAssertTrue(paused, @"the finished torrent was paused");
+    XCTAssertTrue(local.isFileURL, @"the prefetched file completed");
+}
+
 /// A small file of the torrent (a CUE sheet) is fetched next to the stream, at once, with
 /// its exact bytes.
 - (void)testASmallFileIsFetchedNextToTheStream {
