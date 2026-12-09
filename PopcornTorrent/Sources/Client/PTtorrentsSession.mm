@@ -645,6 +645,9 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
 - (void)metadataReceivedAlert:(torrent_handle)th {
     for (PTTorrentStreamer *streamer in [self streamersForTorrentHandle:th]) [streamer metadataReceivedAlert:th];
     [self addDeferredDefaultTrackers:th];
+    // The metadata on disk at once: a magnet played again after the app was killed starts
+    // without asking peers for it.
+    th.save_resume_data(torrent_handle::save_info_dict);
 }
 
 /// A magnet with keyed trackers (see addTorrent): the default trackers once its metadata

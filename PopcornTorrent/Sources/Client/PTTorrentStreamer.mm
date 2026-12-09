@@ -1420,6 +1420,11 @@ static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
     return [NSURL fileURLWithPath:path];
 }
 
+- (void)saveResumeData {
+    if (!_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull || _guest) return;
+    if (_torrentHandle.need_save_resume_data()) _torrentHandle.save_resume_data(torrent_handle::save_info_dict);
+}
+
 #pragma mark - Shared torrents
 
 - (BOOL)isGuest {

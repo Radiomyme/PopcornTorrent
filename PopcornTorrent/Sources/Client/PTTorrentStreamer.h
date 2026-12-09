@@ -184,6 +184,11 @@ typedef NS_ENUM(NSInteger, PTStreamProfile) {
 - (nullable NSURL *)localURLOfCompleteFileAtIndex:(int)index;
 
 /**
+ Writes the torrent's resume data (its pieces and its metadata) to its folder now, instead of only when the stream is cancelled: an app killed while the stream runs then resumes it from disk, without a metadata exchange or a full check. Call it when a file completes, or when the app goes to the background. Does nothing in bounded mode (a file with deleted pieces cannot be resumed), for a guest, or before the metadata.
+ */
+- (void)saveResumeData;
+
+/**
  Download rate limit of this stream's torrent, in bytes per second; 0 (default) for none. Can be set before the start (applied when the torrent is added) or at any time while it runs. For a stream prepared ahead of time (the next track of a playlist, from another torrent) next to the one playing: lift it (0) when it becomes the stream played. Ignored by a stream that joined a download's torrent.
  */
 @property (atomic) int downloadRateLimit;
