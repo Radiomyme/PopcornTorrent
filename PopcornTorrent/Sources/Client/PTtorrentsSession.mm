@@ -123,11 +123,12 @@ static bool PTAddsDefaultTrackers() {
 
 /// The local-network settings of a profile (see PTNetworkTuning): the session's, and what the
 /// tests check for each profile (the loopback testing session turns them all off).
-static void PTApplyLocalNetworkSettings(settings_pack& pack, PTNetworkTuning const& tuning) {
-    pack.set_bool(settings_pack::enable_upnp, tuning.portMapping);
-    pack.set_bool(settings_pack::enable_natpmp, tuning.portMapping);
+/// `allowed` NO (localNetworkDiscoveryAllowed): all of them off, whatever the profile.
+static void PTApplyLocalNetworkSettings(settings_pack& pack, PTNetworkTuning const& tuning, bool allowed = true) {
+    pack.set_bool(settings_pack::enable_upnp, allowed && tuning.portMapping);
+    pack.set_bool(settings_pack::enable_natpmp, allowed && tuning.portMapping);
     pack.set_bool(settings_pack::upnp_ignore_nonrouters, true);
-    pack.set_bool(settings_pack::enable_lsd, tuning.localDiscovery);
+    pack.set_bool(settings_pack::enable_lsd, allowed && tuning.localDiscovery);
 }
 
 /// `existing` followed by the default trackers it does not have yet (same URL, ignoring case
@@ -232,6 +233,8 @@ static void PTRaiseOpenFilesLimit(void) {
     int _minReconnectTime;
     std::atomic<int> _uploadRateLimit;
     std::atomic<bool> _uploadsAllowed;
+    std::atomic<bool> _localNetworkDiscoveryAllowed;
+    std::atomic<bool> _reopensNetworkAfterSuspension;
     NSInteger _reopenGeneration;
 }
 
@@ -363,6 +366,29 @@ static int const kDefaultAllowedFastSetSize = 5;
     _session->set_peer_class(session::local_peer_class_id, local);
 }
 
+#pragma mark - Local network
+
+- (BOOL)localNetworkDiscoveryAllowed {
+    return _localNetworkDiscoveryAllowed.load();
+}
+
+- (void)setLocalNetworkDiscoveryAllowed:(BOOL)allowed {
+    _localNetworkDiscoveryAllowed = allowed;
+    // Loopback testing keeps them all off.
+    if (_session == nullptr || PTLoopbackTestingPort >= 0) return;
+    settings_pack pack;
+    PTApplyLocalNetworkSettings(pack, PTNetworkTuningForProfile(PTNetworkProfileOverride), allowed);
+    _session->apply_settings(pack);
+}
+
+- (BOOL)reopensNetworkAfterSuspension {
+    return _reopensNetworkAfterSuspension.load();
+}
+
+- (void)setReopensNetworkAfterSuspension:(BOOL)reopens {
+    _reopensNetworkAfterSuspension = reopens;
+}
+
 - (void)reopenNetworkForTesting {
     [self reopenNetwork];
 }
@@ -405,7 +431,8 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
         // created here: the old one leaked, with its threads and sockets, and the streams and
         // downloads already running stayed on it, with the sockets that had stopped working.)
         #if TARGET_OS_IOS || TARGET_OS_TV
-        // Suspension detector (see noteMainQueueTickAfterGap:): a main-queue tick every 5 s.
+        // Suspension detector (see noteMainQueueTickAfterGap:): a main-queue tick every 5 s,
+        // acting only when reopensNetworkAfterSuspension is set.
         static dispatch_source_t suspensionTimer;
         static CFAbsoluteTime lastTick;
         lastTick = CFAbsoluteTimeGetCurrent();
@@ -413,7 +440,7 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
         dispatch_source_set_timer(suspensionTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
         dispatch_source_set_event_handler(suspensionTimer, ^{
             CFAbsoluteTime const now = CFAbsoluteTimeGetCurrent();
-            [sharedSession noteMainQueueTickAfterGap:now - lastTick];
+            if (sharedSession.reopensNetworkAfterSuspension) [sharedSession noteMainQueueTickAfterGap:now - lastTick];
             lastTick = now;
         });
         dispatch_resume(suspensionTimer);
@@ -452,6 +479,8 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
     self.deletionFolders = [@{} mutableCopy];
     _uploadRateLimit = 0;
     _uploadsAllowed = true;
+    _localNetworkDiscoveryAllowed = true;
+    _reopensNetworkAfterSuspension = false;
     [self setupSession];
     [self setupAlertLoop];
     return self;
@@ -485,7 +514,7 @@ static NSTimeInterval const PTSuspensionGapSeconds = 60;
     pack.set_bool(settings_pack::suggest_read_cache, false);
     // Port mapping (see PTNetworkTuning): without it no peer behind another NAT can ever
     // connect to us. Set before the session starts (no split second of defaults).
-    PTApplyLocalNetworkSettings(pack, tuning);
+    PTApplyLocalNetworkSettings(pack, tuning, _localNetworkDiscoveryAllowed.load());
     // The selected file, the part file of the others and another torrent's (a stream next to
     // a download): 2 made libtorrent close and reopen files between writes.
     pack.set_int(settings_pack::file_pool_size, 8);

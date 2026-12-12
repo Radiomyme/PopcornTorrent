@@ -28,5 +28,17 @@
 /// libtorrent's default.
 @property (atomic) BOOL uploadsAllowed;
 
+/// NO: no UPnP, NAT-PMP or local service discovery (LSD), whatever the platform: no port is
+/// opened on the user's router and the torrents are not announced to the local network; only
+/// peers the session reaches itself (outgoing connections, enough for a stream). YES
+/// (default): each platform's defaults (on for tvOS and macOS, off on iOS).
+@property (atomic) BOOL localNetworkDiscoveryAllowed;
+
+/// YES: on iOS and tvOS, the network is reopened (sockets, DHT, re-announce) when the app
+/// comes back from a suspension of more than 60 s, noticed by a 5 s main-queue tick even when
+/// it is woken in the background (a play from the lock screen, with no "did become active").
+/// For audio apps paused in the background. NO (default): only the existing tvOS wake path.
+@property (atomic) BOOL reopensNetworkAfterSuspension;
+
 @end
 
