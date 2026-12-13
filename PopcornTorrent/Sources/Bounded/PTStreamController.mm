@@ -186,7 +186,8 @@ PinSet StreamController::pins() const {
     PinSet pins;
     FileGeometry const& geo = m_config.geometry;
     int32_t const tailFirst = std::max(geo.firstPiece(), geo.lastPiece() - std::max(1, m_config.tailPieces) + 1);
-    pins.tailStart = geo.pieceBegin(tailFirst);
+    // Full mode without a tail pin (tailPieces 0: an audio format that keeps nothing at its end).
+    pins.tailStart = (m_config.tailPieces <= 0 && !m_bounded.load()) ? -1 : geo.pieceBegin(tailFirst);
     if (m_bounded.load()) {
         pins.headEnd = m_headPinEnd.load();
         int64_t const parsedTail = m_parsedTailStart.load();
@@ -989,8 +990,12 @@ void StreamController::applyPriorities(lt::torrent& torrent, std::vector<uint8_t
     }
     if (changed.empty()) return;
     if (changed.size() > 64) {
+        // The other pieces keep their priorities: other files of the torrent may be wanted
+        // too (an album's previous track, a prefetched next one).
         int const pieceCount = torrent.torrent_file().num_pieces();
-        lt::aux::vector<lt::download_priority_t, lt::piece_index_t> all(size_t(pieceCount), lt::dont_download);
+        lt::aux::vector<lt::download_priority_t, lt::piece_index_t> all;
+        torrent.piece_priorities(&all);
+        if (all.size() != size_t(pieceCount)) all.assign(size_t(pieceCount), lt::dont_download);
         for (int32_t i = 0; i < m_count; ++i) {
             all[lt::piece_index_t(m_first + i)] = lt::download_priority_t(priorities[size_t(i)]);
         }

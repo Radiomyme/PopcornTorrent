@@ -19,6 +19,13 @@
 /// background: reopens the listen sockets and re-announces every torrent.
 - (void)reopenNetworkForTesting;
 
+/// The suspension detector's decision for a main-queue tick `gap` seconds after the previous
+/// one: YES when it reopened the network (the app was suspended).
+- (BOOL)noteMainQueueTickAfterGapForTesting:(NSTimeInterval)gap;
+
+/// How many times the network was reopened since launch.
+- (NSInteger)networkReopenCountForTesting;
+
 /// Makes sessions created afterwards use the network settings of another platform: "tv",
 /// "ios" or "mac" (nil: this one). Call it before the first `+sharedSession`.
 + (void)setNetworkProfileForTesting:(NSString *)profile;

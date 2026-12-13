@@ -86,6 +86,16 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
 };
 
 /**
+ What a stream plays, which sets how much of the file it waits for before it is ready (full storage mode; bounded mode keeps its own rules).
+ */
+typedef NS_ENUM(NSInteger, PTStreamProfile) {
+    /// Films: 3 % of the file ahead of the reader (1 to 20 pieces) and its last 1 or 2 pieces (MKV Cues, MP4 moov) before ready.
+    PTStreamProfileVideo = 0,
+    /// Music tracks (5 to 100 MB): ready once about 512 KiB of the start is on disk (whole pieces, at least one), an 8 MiB window at top priority. The tail only where the format may keep its index there: required for MP4 / M4A / M4B / AAC (moov), pinned but not waited for with MP3 (ID3v1), not pinned at all with FLAC, WAV, AIFF.
+    PTStreamProfileAudio = 1,
+};
+
+/**
  A class that streams magnet links or `.torrent` files to a `GCDWebServer`.
  */
 @interface PTTorrentStreamer : NSObject
@@ -99,6 +109,16 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
  Directory used for this streamer's data instead of `+downloadDirectory` (for example another volume, or tests). `nil` (default) keeps `+downloadDirectory`. Set it before starting the stream.
  */
 @property (atomic, copy, nullable) NSString *downloadDirectoryOverride;
+
+/**
+ Name of the folder, inside the download directory, that holds this stream's torrent data and resume data. `nil` (default): derived from the magnet link or the `.torrent` file (an MD5 of it), so the same torrent named by two different magnets gets two folders. Set it (to the info-hash, say) to find a torrent's data again whatever link names it: an app keeping a cache of torrents. Set it before starting the stream.
+ */
+@property (atomic, copy, nullable) NSString *directoryName;
+
+/**
+ What this stream plays (`PTStreamProfileVideo` by default): how much of the file it waits for before `readyToPlay`. Set it before starting the stream; a file switch (`switchToFileWithSelection:`) uses it too.
+ */
+@property (atomic) PTStreamProfile streamProfile;
 
 /**
  Begins streaming of a torrent.
@@ -123,6 +143,65 @@ typedef NS_ENUM(NSInteger, PTStorageMode) {
  @param deleteData  Pass `YES` to clear the download directory, `NO` to keep the downloaded directory. In bounded mode the data is always deleted: a file with deleted pieces cannot be resumed.
  */
 - (void)cancelStreamingAndDeleteData:(BOOL)deleteData;
+
+/**
+ Streams another file of the same torrent in place, without removing the torrent from the session: its metadata, its peers and the pieces already on disk are kept (the next track of an album, the next episode of a pack). Much faster than a new streamer of the same torrent, which has to add it again and find its peers again.
+
+ Only for a stream of its own (not one that joined a download) in full storage mode that has its metadata (`hasMetadata`). The previous file stops driving the torrent at once: its HTTP reads still waiting fail, and what it downloaded stays on disk. The HTTP server is restarted for the new file and `readyToPlay` is called once its first and last pieces are on disk, with its URL. Progress keeps going to the stream's progress block.
+
+ @param selection    Picks the file, from the same list as the start's selection block. Called synchronously on the calling thread.
+ @param readyToPlay  Called when the new file is ready, as at the start.
+ @param failure      Replaces the stream's failure block (nil keeps the current one).
+ @param error        Set when the switch is impossible (`PTTorrentStreamerErrorNoFileSelected` when the selection chose no file): the current file keeps streaming untouched.
+ @return Whether the stream switched to the new file.
+ */
+- (BOOL)switchToFileWithSelection:(PTTorrentStreamerSelection)selection
+                      readyToPlay:(PTTorrentStreamerReadyToPlay)readyToPlay
+                          failure:(PTTorrentStreamerFailure _Nullable)failure
+                            error:(NSError * _Nullable * _Nullable)error;
+
+/**
+ Downloads another file of the torrent at low priority, behind the streamed file's window (the next track of an album, so that `switchToFileWithSelection:` finds it on disk). The sequential picker fetches it in file order: its start first. Its data goes into the file itself (never libtorrent's part file), so a later stream or switch reads it. Does nothing before the metadata, in bounded mode, for the streamed file itself or an index out of range.
+
+ @param index  The file, an index in the list the selection block got (`torrentFileNames`).
+ */
+- (void)prefetchFileAtIndex:(int)index;
+
+/**
+ Downloads a small file of the torrent at top priority, next to the stream (an album's CUE sheet, read before the image it describes is played), and hands over its bytes once all its pieces are verified. The completion runs on the main queue, with nil: before the metadata, in bounded mode, for an index out of range, a file over 4 MiB, after `timeout` seconds or a cancel. The file itself may be the streamed one.
+
+ @param index       The file, an index in the list the selection block got (`torrentFileNames`).
+ @param timeout     Seconds to wait for it.
+ @param completion  Its bytes, or nil.
+ */
+- (void)fetchFileAtIndex:(int)index timeout:(NSTimeInterval)timeout completion:(void (^)(NSData * _Nullable data))completion;
+
+/**
+ The file on disk, once every one of its pieces is verified: a player can read it directly (the next track of a playlist, queued for gapless playback while the stream's server still serves the current one). nil before, in bounded mode (its data is deleted as it is read), or for an index out of range.
+
+ @param index  The file, an index in the list the selection block got (`torrentFileNames`).
+ */
+- (nullable NSURL *)localURLOfCompleteFileAtIndex:(int)index;
+
+/**
+ Writes the torrent's resume data (its pieces and its metadata) to its folder now, instead of only when the stream is cancelled: an app killed while the stream runs then resumes it from disk, without a metadata exchange or a full check. Call it when a file completes, or when the app goes to the background. Does nothing in bounded mode (a file with deleted pieces cannot be resumed), for a guest, or before the metadata.
+ */
+- (void)saveResumeData;
+
+/**
+ Download rate limit of this stream's torrent, in bytes per second; 0 (default) for none. Can be set before the start (applied when the torrent is added) or at any time while it runs. For a stream prepared ahead of time (the next track of a playlist, from another torrent) next to the one playing: lift it (0) when it becomes the stream played. Ignored by a stream that joined a download's torrent.
+ */
+@property (atomic) int downloadRateLimit;
+
+/**
+ The torrent's files (their paths inside it) once the metadata is known, else an empty array.
+ */
+@property (nonatomic, readonly) NSArray<NSString *> *torrentFileNames;
+
+/**
+ Index of the streamed file in `torrentFileNames`, `PTTorrentStreamerNoFileIndex` before the selection.
+ */
+@property (nonatomic, readonly) int streamedFileIndex;
     
 /**
  Status of the torrent that is currently streaming. Will return all 0 struct if no torrent is being streamed. In bounded mode `totalProgress` is the share of the file downloaded once and reaches 1 only if the whole file is on disk (`fileComplete`). In full mode it is the share of the selected file's pieces downloaded (never libtorrent's progress, which leaves out the gap behind the reader while it waits) and reaches 1 once every piece of the file is there.

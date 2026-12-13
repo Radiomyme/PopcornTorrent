@@ -123,11 +123,12 @@ static bool PTAddsDefaultTrackers() {
 
 /// The local-network settings of a profile (see PTNetworkTuning): the session's, and what the
 /// tests check for each profile (the loopback testing session turns them all off).
-static void PTApplyLocalNetworkSettings(settings_pack& pack, PTNetworkTuning const& tuning) {
-    pack.set_bool(settings_pack::enable_upnp, tuning.portMapping);
-    pack.set_bool(settings_pack::enable_natpmp, tuning.portMapping);
+/// `allowed` NO (localNetworkDiscoveryAllowed): all of them off, whatever the profile.
+static void PTApplyLocalNetworkSettings(settings_pack& pack, PTNetworkTuning const& tuning, bool allowed = true) {
+    pack.set_bool(settings_pack::enable_upnp, allowed && tuning.portMapping);
+    pack.set_bool(settings_pack::enable_natpmp, allowed && tuning.portMapping);
     pack.set_bool(settings_pack::upnp_ignore_nonrouters, true);
-    pack.set_bool(settings_pack::enable_lsd, tuning.localDiscovery);
+    pack.set_bool(settings_pack::enable_lsd, allowed && tuning.localDiscovery);
 }
 
 /// `existing` followed by the default trackers it does not have yet (same URL, ignoring case
@@ -218,6 +219,8 @@ static void PTRaiseOpenFilesLimit(void) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *deletionFolders; // the folder of a torrent removed with its files
 @property (nonatomic, strong, nullable) dispatch_queue_t alertsQueue;
 @property (nonatomic, getter=isAlertsLoopActive) BOOL alertsLoopActive;
+// How many times the network was reopened (suspension detector, tvOS wake): for the tests.
+@property (atomic) NSInteger networkReopenCount;
 
 
 @end
@@ -228,6 +231,10 @@ static void PTRaiseOpenFilesLimit(void) {
     int _torrentConnections;
     bool _dhtEnabled;
     int _minReconnectTime;
+    std::atomic<int> _uploadRateLimit;
+    std::atomic<bool> _uploadsAllowed;
+    std::atomic<bool> _localNetworkDiscoveryAllowed;
+    std::atomic<bool> _reopensNetworkAfterSuspension;
     NSInteger _reopenGeneration;
 }
 
@@ -255,6 +262,7 @@ static void PTRaiseOpenFilesLimit(void) {
     settings_pack const pack = _session->get_settings();
     return @{
         @"connections_limit": @(pack.get_int(settings_pack::connections_limit)),
+        @"upload_rate_limit": @(pack.get_int(settings_pack::upload_rate_limit)),
         @"connection_speed": @(pack.get_int(settings_pack::connection_speed)),
         @"torrent_connect_boost": @(pack.get_int(settings_pack::torrent_connect_boost)),
         @"max_queued_disk_bytes": @(pack.get_int(settings_pack::max_queued_disk_bytes)),
@@ -318,8 +326,92 @@ static void PTRaiseOpenFilesLimit(void) {
     return _session ? (int)_session->listen_port() : 0;
 }
 
+#pragma mark - Uploads
+
+// libtorrent's default number of upload slots (unchoke_slots_limit).
+static int const kDefaultUploadSlots = 8;
+// libtorrent's default number of pieces a choked peer may still download (allowed_fast_set_size).
+static int const kDefaultAllowedFastSetSize = 5;
+
+- (int)uploadRateLimit {
+    return _uploadRateLimit.load();
+}
+
+- (void)setUploadRateLimit:(int)limit {
+    _uploadRateLimit = std::max(0, limit);
+    if (_session == nullptr) return;
+    settings_pack pack;
+    pack.set_int(settings_pack::upload_rate_limit, _uploadRateLimit.load());
+    _session->apply_settings(pack);
+}
+
+- (BOOL)uploadsAllowed {
+    return _uploadsAllowed.load();
+}
+
+- (void)setUploadsAllowed:(BOOL)allowed {
+    _uploadsAllowed = allowed;
+    if (_session == nullptr) return;
+    settings_pack pack;
+    // 0 slots: the choker unchokes nobody, an interested peer is not unchoked on arrival,
+    // and there is no optimistic unchoke (session_impl::recalculate_optimistic_unchoke_slots).
+    pack.set_int(settings_pack::unchoke_slots_limit, allowed ? kDefaultUploadSlots : 0);
+    // Nor the "allowed fast" pieces of the fast extension, which a choked peer may download.
+    pack.set_int(settings_pack::allowed_fast_set_size, allowed ? kDefaultAllowedFastSetSize : 0);
+    _session->apply_settings(pack);
+    // Peers on the local network (and loopback) ignore upload slots by default: not while
+    // uploads are not allowed.
+    peer_class_info local = _session->get_peer_class(session::local_peer_class_id);
+    local.ignore_unchoke_slots = allowed;
+    _session->set_peer_class(session::local_peer_class_id, local);
+}
+
+#pragma mark - Local network
+
+- (BOOL)localNetworkDiscoveryAllowed {
+    return _localNetworkDiscoveryAllowed.load();
+}
+
+- (void)setLocalNetworkDiscoveryAllowed:(BOOL)allowed {
+    _localNetworkDiscoveryAllowed = allowed;
+    // Loopback testing keeps them all off.
+    if (_session == nullptr || PTLoopbackTestingPort >= 0) return;
+    settings_pack pack;
+    PTApplyLocalNetworkSettings(pack, PTNetworkTuningForProfile(PTNetworkProfileOverride), allowed);
+    _session->apply_settings(pack);
+}
+
+- (BOOL)reopensNetworkAfterSuspension {
+    return _reopensNetworkAfterSuspension.load();
+}
+
+- (void)setReopensNetworkAfterSuspension:(BOOL)reopens {
+    _reopensNetworkAfterSuspension = reopens;
+}
+
 - (void)reopenNetworkForTesting {
     [self reopenNetwork];
+}
+
+- (BOOL)noteMainQueueTickAfterGapForTesting:(NSTimeInterval)gap {
+    return [self noteMainQueueTickAfterGap:gap];
+}
+
+- (NSInteger)networkReopenCountForTesting {
+    return self.networkReopenCount;
+}
+
+/// A suspended app runs nothing: the 5 s tick of the suspension detector comes late, by the
+/// time it was suspended. A music app playing in the background is never suspended; paused, it
+/// is after some 30 s, its sockets may be gone, and a play from the lock screen wakes it in the
+/// background (no "did become active"): the network is reopened at the first tick after.
+static NSTimeInterval const PTSuspensionGapSeconds = 60;
+
+- (BOOL)noteMainQueueTickAfterGap:(NSTimeInterval)gap {
+    if (gap <= PTSuspensionGapSeconds) return NO;
+    NSLog(@"PopcornTorrent: the app was suspended for %.0f s, reopening the network", gap);
+    [self reopenNetwork];
+    return YES;
 }
 
 + (instancetype)sharedSession {
@@ -338,6 +430,22 @@ static void PTRaiseOpenFilesLimit(void) {
         // re-announce, in the same session. (A new session per long background used to be
         // created here: the old one leaked, with its threads and sockets, and the streams and
         // downloads already running stayed on it, with the sockets that had stopped working.)
+        #if TARGET_OS_IOS || TARGET_OS_TV
+        // Suspension detector (see noteMainQueueTickAfterGap:): a main-queue tick every 5 s,
+        // acting only when reopensNetworkAfterSuspension is set.
+        static dispatch_source_t suspensionTimer;
+        static CFAbsoluteTime lastTick;
+        lastTick = CFAbsoluteTimeGetCurrent();
+        suspensionTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(suspensionTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
+        dispatch_source_set_event_handler(suspensionTimer, ^{
+            CFAbsoluteTime const now = CFAbsoluteTimeGetCurrent();
+            if (sharedSession.reopensNetworkAfterSuspension) [sharedSession noteMainQueueTickAfterGap:now - lastTick];
+            lastTick = now;
+        });
+        dispatch_resume(suspensionTimer);
+        #endif
+
         #if TARGET_OS_TV
         backgroundToken = [[NSNotificationCenter defaultCenter] addObserverForName: UIApplicationDidEnterBackgroundNotification
                                               object: nil
@@ -369,6 +477,10 @@ static void PTRaiseOpenFilesLimit(void) {
     self.deletionGroups = [@{} mutableCopy];
     self.deferredDefaultTrackers = [NSMutableSet set];
     self.deletionFolders = [@{} mutableCopy];
+    _uploadRateLimit = 0;
+    _uploadsAllowed = true;
+    _localNetworkDiscoveryAllowed = true;
+    _reopensNetworkAfterSuspension = false;
     [self setupSession];
     [self setupAlertLoop];
     return self;
@@ -402,7 +514,7 @@ static void PTRaiseOpenFilesLimit(void) {
     pack.set_bool(settings_pack::suggest_read_cache, false);
     // Port mapping (see PTNetworkTuning): without it no peer behind another NAT can ever
     // connect to us. Set before the session starts (no split second of defaults).
-    PTApplyLocalNetworkSettings(pack, tuning);
+    PTApplyLocalNetworkSettings(pack, tuning, _localNetworkDiscoveryAllowed.load());
     // The selected file, the part file of the others and another torrent's (a stream next to
     // a download): 2 made libtorrent close and reopen files between writes.
     pack.set_int(settings_pack::file_pool_size, 8);
@@ -562,6 +674,9 @@ static void PTRaiseOpenFilesLimit(void) {
 - (void)metadataReceivedAlert:(torrent_handle)th {
     for (PTTorrentStreamer *streamer in [self streamersForTorrentHandle:th]) [streamer metadataReceivedAlert:th];
     [self addDeferredDefaultTrackers:th];
+    // The metadata on disk at once: a magnet played again after the app was killed starts
+    // without asking peers for it.
+    th.save_resume_data(torrent_handle::save_info_dict);
 }
 
 /// A magnet with keyed trackers (see addTorrent): the default trackers once its metadata
@@ -817,6 +932,7 @@ static void PTRaiseOpenFilesLimit(void) {
 
 - (void)reopenNetwork {
     if (_session == nullptr) return;
+    self.networkReopenCount += 1;
     // No listen socket (nor DHT), then the configured ones again: sockets are recreated even
     // when their address did not change (reopen_network_sockets keeps sockets that look the
     // same). Peer connections and torrents are kept.
@@ -867,7 +983,7 @@ static void PTRaiseOpenFilesLimit(void) {
     // Not auto-managed any more, or libtorrent's auto-manager would resume it and seed in the background.
     torrent.unset_flags(torrent_flags::auto_managed);
     if (torrent.need_save_resume_data()) {
-        torrent.save_resume_data();
+        torrent.save_resume_data(torrent_handle::save_info_dict);
     }
     torrent.flush_cache();
     torrent.pause(torrent_handle::graceful_pause);
@@ -918,7 +1034,7 @@ static void PTRaiseOpenFilesLimit(void) {
     }
     
     if (saveResumeData && !deleteFiles && torrent.need_save_resume_data()) {
-        torrent.save_resume_data();
+        torrent.save_resume_data(torrent_handle::save_info_dict);
     }
     torrent.flush_cache();
     

@@ -47,6 +47,27 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     return present;
 }
 
+/// Audio profile: what a format may need from the end of its file at open.
+typedef NS_ENUM(NSInteger, PTAudioTail) {
+    PTAudioTailNone,     // FLAC, WAV, AIFF: nothing at the end
+    PTAudioTailPinned,   // MP3 (ID3v1), others: fetched first, not waited for
+    PTAudioTailRequired, // MP4 family: the moov may be at the end
+};
+
+/// How much of a track's start the audio profile waits for (whole pieces, at least one): about
+/// 5 s of CD-quality FLAC, 15 to 30 s of MP3. The player buffers further itself, through the
+/// HTTP server, which waits for missing pieces.
+static int64_t const kAudioReadyHeadBytes = 512 * 1024;
+/// The window ahead of the reader in the audio profile.
+static int64_t const kAudioWindowBytes = 8 * 1024 * 1024;
+
+static PTAudioTail PTAudioTailForFile(NSString *path) {
+    NSString *extension = path.pathExtension.lowercaseString;
+    if ([@[@"flac", @"wav", @"aif", @"aiff"] containsObject:extension]) return PTAudioTailNone;
+    if ([@[@"m4a", @"m4b", @"mp4", @"aac", @"alac", @"mov", @"caf"] containsObject:extension]) return PTAudioTailRequired;
+    return PTAudioTailPinned;
+}
+
 @implementation PTTorrentStreamer {
     BOOL _allowsBoundedStorage;
     int64_t _storageReserve;
@@ -77,6 +98,10 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // Full mode: libtorrent's "finished" alerts that came with pieces of the file missing
     // (torrentFinishedAlert:), for storageStatistics.
     std::atomic<int64_t> _earlyFinishes;
+    // Bytes per second, 0: none (downloadRateLimit).
+    std::atomic<int> _downloadRateLimit;
+    // PTStreamProfile.
+    std::atomic<int> _streamProfile;
 }
 
 - (instancetype)init {
@@ -88,6 +113,8 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
         _monitorLoopGeneration = 0;
         _noFileReported = false;
         _earlyFinishes = 0;
+        _downloadRateLimit = 0;
+        _streamProfile = int(PTStreamProfileVideo);
         selectedFileIndex = -1;
         // Opt-in: bounded storage only works when the consumer releases what it read
         // (setConsumedBefore:), which an app has to do on purpose.
@@ -145,7 +172,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
                                     selectFileToStream:(PTTorrentStreamerSelection)callback{
     self.selectionBlock = callback;
     [self startStreamingFromFileOrMagnetLink:filePathOrMagnetLink
-                               directoryName:nil
+                               directoryName:self.directoryName.length > 0 ? self.directoryName : nil
                                     progress:progress
                                  readyToPlay:readyToPlay
                                      failure:failure];
@@ -277,6 +304,7 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     std::atomic_store(&_controller, controller);
     tp.extensions.push_back(ptbounded::makeStreamPluginFactory(controller));
 
+    tp.download_limit = std::max(0, _downloadRateLimit.load());
     NSError *error;
     _torrentHandle = [self.session addTorrent:self params:tp error:&error];
 
@@ -837,7 +865,18 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // download first pieces
     MIN_PIECES = (ti->files().file_size(file_index) * 0.03) / ti->piece_length();
     MIN_PIECES = std::max(1, std::min(MIN_PIECES, 20));
-    int const maxEndPieces = MIN_PIECES <= 6 ? 1 : 2;
+    int maxEndPieces = MIN_PIECES <= 6 ? 1 : 2;
+    BOOL const audio = !bounded && self.streamProfile == PTStreamProfileAudio;
+    PTAudioTail const audioTail = audio ? PTAudioTailForFile(filePath) : PTAudioTailRequired;
+    if (audio) {
+        // A track: a few seconds of audio before ready, not 3 % of the file; the tail only
+        // where the format may need it at open.
+        int64_t const pieceLength = ti->piece_length();
+        int64_t const headBytes = std::min<int64_t>(file_size, kAudioReadyHeadBytes);
+        int32_t const filePieces = std::max(1, int32_t((file_size + pieceLength - 1) / pieceLength));
+        MIN_PIECES = std::max(1, std::min<int>(filePieces, int((headBytes + pieceLength - 1) / pieceLength)));
+        maxEndPieces = audioTail == PTAudioTailRequired ? 1 : 0;
+    }
 
     ptbounded::StreamConfig config;
     config.geometry.fileOffset = ti->files().file_offset(file_index);
@@ -854,8 +893,9 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // top priority: at least kTailPinBytes in whole pieces (at most 10 pieces), never fewer
     // pieces than before. The stream still waits only for the last 1 or 2 of them, as before
     // (full mode: only those get deadlines; the rest come right after the head window).
-    int const tailPieces = ptbounded::tailPinPieces(config.geometry, bounded ? ptbounded::kTailPinPieces : maxEndPieces);
-    config.urgentTailPieces = bounded ? 0 : maxEndPieces;
+    int const tailPieces = audio ? (audioTail == PTAudioTailNone ? 0 : 1)
+                                 : ptbounded::tailPinPieces(config.geometry, bounded ? ptbounded::kTailPinPieces : maxEndPieces);
+    config.urgentTailPieces = bounded ? 0 : (audio ? tailPieces : maxEndPieces);
     if (bounded) {
         // A window of at least 32 MiB at top priority, fetched first by the sequential
         // picker. No libtorrent deadlines here: while time-critical pieces exist it keeps
@@ -881,6 +921,14 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
         int64_t const pieceLength = ti->piece_length();
         config.windowPieces = MIN_PIECES;
         config.topPriorityPieces = std::min(MIN_PIECES, std::max(2, int((8 * ptbounded::kMiB + pieceLength - 1) / pieceLength)));
+        if (audio) {
+            // The ready head is small: the window ahead of the reader still covers 8 MiB (a
+            // minute of FLAC). Only the head is at top priority: a whole window at top
+            // priority comes in no particular order, and the head waits for all of it.
+            int const window = std::max(MIN_PIECES, int((kAudioWindowBytes + pieceLength - 1) / pieceLength));
+            config.windowPieces = std::min(window, std::max(1, config.geometry.pieceCount()));
+            config.topPriorityPieces = std::min(MIN_PIECES, config.windowPieces);
+        }
         config.deadlineHorizonPieces = -1;
         config.lateAfterMs = 1000;
         config.tailPieces = tailPieces;
@@ -1140,6 +1188,257 @@ static int64_t presentFileBytes(ptbounded::FileGeometry const& geometry, torrent
     // Stop the finished torrent (no seeding); it is removed from the session at cancel.
     // A stream that joined a download's torrent leaves that to the download.
     if (!_guest) [self.session finishTorrent:self];
+}
+
+#pragma mark - Stream profile
+
+- (PTStreamProfile)streamProfile {
+    return PTStreamProfile(_streamProfile.load());
+}
+
+- (void)setStreamProfile:(PTStreamProfile)streamProfile {
+    _streamProfile = int(streamProfile);
+}
+
+#pragma mark - Files of the torrent (albums, packs)
+
+/// Each file's path inside the torrent (UTF-8, folders included) and size, in torrent order:
+/// what the selection blocks get.
+static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<NSString *> **names, NSArray<NSNumber *> **sizes) {
+    NSMutableArray<NSString *> *fileNames = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *fileSizes = [NSMutableArray array];
+    if (ti) {
+        auto const& files = ti->files();
+        for (int i = 0; i < ti->num_files(); i++) {
+            std::string const name = files.file_path(file_index_t(i));
+            [fileNames addObject:[NSString stringWithUTF8String:name.c_str()] ?: [NSString stringWithFormat:@"%s", name.c_str()]];
+            [fileSizes addObject:@(files.file_size(file_index_t(i)))];
+        }
+    }
+    if (names) *names = [fileNames copy];
+    if (sizes) *sizes = [fileSizes copy];
+}
+
+- (NSArray<NSString *> *)torrentFileNames {
+    if (!_torrentHandle.is_valid() || !_hasMetadata.load()) return @[];
+    NSArray<NSString *> *names = nil;
+    PTFileListOf(_torrentHandle.torrent_file(), &names, nil);
+    return names;
+}
+
+- (int)streamedFileIndex {
+    return selectedFileIndex;
+}
+
+- (int)downloadRateLimit {
+    return _downloadRateLimit.load();
+}
+
+- (void)setDownloadRateLimit:(int)limit {
+    _downloadRateLimit = std::max(0, limit);
+    torrent_handle th = _torrentHandle;
+    // A guest's torrent is its owner's: its limit is not ours to change.
+    if (!_guest && th.is_valid()) th.set_download_limit(std::max(0, limit));
+}
+
+- (BOOL)switchToFileWithSelection:(PTTorrentStreamerSelection)selection
+                      readyToPlay:(PTTorrentStreamerReadyToPlay)readyToPlay
+                          failure:(PTTorrentStreamerFailure)failure
+                            error:(NSError * _Nullable * _Nullable)errorOut {
+    auto refuse = ^BOOL(NSError *error) {
+        if (errorOut) *errorOut = error;
+        NSLog(@"PopcornTorrent: no file switch: %@", error.localizedDescription);
+        return NO;
+    };
+    auto previous = [self controller];
+    if (_guest || !_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull
+        || !previous || !previous->isConfigured()) {
+        return refuse([NSError errorWithDomain:PTTorrentStreamerErrorDomain code:PTTorrentStreamerErrorFile userInfo:@{
+            NSLocalizedDescriptionKey: @"This stream cannot switch to another file: start a new stream instead."}]);
+    }
+    if ([self.session hasGuests:self]) {
+        // Streams that joined this one read its file: it cannot change under them.
+        return refuse([NSError errorWithDomain:PTTorrentStreamerErrorDomain code:PTTorrentStreamerErrorTorrentInUse userInfo:@{
+            NSLocalizedDescriptionKey: @"Another playback reads this torrent: stop it, then try again."}]);
+    }
+    torrent_handle th = _torrentHandle;
+    auto ti = th.torrent_file();
+    NSArray<NSString *> *names = nil;
+    NSArray<NSNumber *> *sizes = nil;
+    PTFileListOf(ti, &names, &sizes);
+    int const index = selection ? selection(names, sizes) : PTTorrentStreamerNoFileIndex;
+    if (!ti || index < 0 || index >= ti->num_files()) return refuse([self noFileSelectedError]);
+
+    // The previous file stops driving the torrent: its plugin goes, its waiting reads fail.
+    auto controller = std::make_shared<ptbounded::StreamController>();
+    __weak __typeof__(self) weakSelf = self;
+    controller->setAvailabilityHandler([weakSelf]() {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf evaluateReadiness]; });
+    });
+    std::atomic_store(&_controller, controller);
+    previous->detach(nullptr);
+    previous->cancel();
+    if (self.mediaServer.isRunning) [self.mediaServer stop];
+    [self.mediaServer removeAllHandlers];
+    self.streaming = NO;
+    self.selectionBlock = selection;
+    self.readyToPlayBlock = readyToPlay;
+    if (failure) self.failureBlock = failure;
+    selectedFileIndex = index;
+    _isFinished = false;
+    _noFileReported = false;
+
+    // File priorities: the new file at top (its data in the file, not in the part file), the
+    // other wanted files (the previous one, prefetched ones) go on at low priority behind it.
+    auto filePriorities = th.get_file_priorities();
+    for (size_t i = 0; i < filePriorities.size(); i++) {
+        if (filePriorities[i] != dont_download) filePriorities[i] = low_priority;
+    }
+    filePriorities[size_t(index)] = top_priority;
+    th.prioritize_files(filePriorities);
+
+    file_index_t const fileIndex(index);
+    _requiredSpace = ti->files().file_size(fileIndex);
+    _fileName = names[index];
+    NSString *filePath = [self.savePath stringByAppendingPathComponent:_fileName];
+    struct ::stat info;
+    BOOL const existed = ::stat(filePath.fileSystemRepresentation, &info) == 0 && info.st_blocks > 0;
+    ptbounded::BudgetPlan plan;
+    plan.decision = ptbounded::StorageDecision::Full;
+    // sharedTorrent: pieces of the file may still sit in libtorrent's write cache (written
+    // through the previous file's boundary piece, or prefetched): trusted once it is flushed.
+    [self configureController:controller torrent:th fileIndex:fileIndex filePath:filePath bounded:NO
+                         plan:plan reserveBytes:self.storageReserve fileExisted:existed sharedTorrent:YES];
+    th.add_extension(ptbounded::makeStreamPluginFactory(controller));
+    NSLog(@"PopcornTorrent: switched to file %d of the torrent (%@, %lld bytes%@)", index, _fileName,
+          _requiredSpace, existed ? @", data on disk" : @"");
+
+    // A torrent that had finished its wanted pieces dropped its seeds: find them again now.
+    [self.session retryDroppedPeersSoon];
+    [self updateAndMonitorTorrentProgress];
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf evaluateReadiness]; });
+    return YES;
+}
+
+- (void)prefetchFileAtIndex:(int)index {
+    if (_guest || !_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull) return;
+    torrent_handle th = _torrentHandle;
+    auto ti = th.torrent_file();
+    if (!ti || index < 0 || index >= ti->num_files() || index == selectedFileIndex) return;
+    auto filePriorities = th.get_file_priorities();
+    if (size_t(index) >= filePriorities.size() || filePriorities[size_t(index)] != dont_download) return;
+    filePriorities[size_t(index)] = low_priority;
+    th.prioritize_files(filePriorities);
+    [self wakeForNewlyWantedPieces];
+}
+
+/// A file newly wanted from a finished torrent: finishTorrent: paused it (no seeding), so it
+/// resumes, and the seeds it dropped come back for the new pieces.
+static bool ti_is_private(torrent_handle const& th) {
+    auto ti = th.torrent_file();
+    return ti && ti->priv();
+}
+
+- (void)wakeForNewlyWantedPieces {
+    torrent_handle th = _torrentHandle;
+    bool const paused = th.is_valid() && ((th.flags() & torrent_flags::paused));
+    if (!_isFinished && !paused) return;
+    _isFinished = false;
+    // Its seeds were counted out of its connect candidates when it finished: one connection
+    // attempt at the next plan counts them in again (as after an early finish).
+    if (auto controller = [self controller]) controller->noteEarlyFinish();
+    if (paused) {
+        th.resume();
+        // Peers again from the trackers and the DHT: the seeds it had are gone.
+        th.force_reannounce(0, -1, torrent_handle::ignore_min_interval);
+        if (!ti_is_private(th)) th.force_dht_announce();
+    }
+    [self.session retryDroppedPeersSoon];
+    [self updateAndMonitorTorrentProgress];
+}
+
+static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
+
+- (void)fetchFileAtIndex:(int)index timeout:(NSTimeInterval)timeout completion:(void (^)(NSData * _Nullable data))completion {
+    void (^done)(NSData *) = ^(NSData *data) { dispatch_async(dispatch_get_main_queue(), ^{ completion(data); }); };
+    if (_guest || !_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull) return done(nil);
+    torrent_handle th = _torrentHandle;
+    auto ti = th.torrent_file();
+    if (!ti || index < 0 || index >= ti->num_files()) return done(nil);
+    file_index_t const file(index);
+    int64_t const size = ti->files().file_size(file);
+    if (size > kFetchedFileMaxBytes) return done(nil);
+    NSString *path = [self.savePath stringByAppendingPathComponent:
+                      [NSString stringWithUTF8String:ti->files().file_path(file).c_str()]];
+    if (size == 0) return done([NSData data]);
+
+    if (index != selectedFileIndex) {
+        auto filePriorities = th.get_file_priorities();
+        if (size_t(index) < filePriorities.size() && filePriorities[size_t(index)] != top_priority) {
+            filePriorities[size_t(index)] = top_priority;
+            th.prioritize_files(filePriorities);
+            [self wakeForNewlyWantedPieces];
+        }
+    }
+    piece_index_t const first = ti->map_file(file, 0, 0).piece;
+    piece_index_t const last = ti->map_file(file, size - 1, 0).piece;
+    // Its first and last pieces may be the streamed file's too, under the stream controller's
+    // priorities (low beyond its window): a deadline makes them urgent whatever their
+    // priority. The controller only resets the deadlines it set, and libtorrent drops one
+    // once its piece is in; a timeout resets those still there.
+    for (piece_index_t piece = first; piece <= last; ++piece) {
+        if (!th.have_piece(piece)) th.set_piece_deadline(piece, 0, {});
+    }
+
+    // Polled: a few pieces at most, and no alert to wire for one file.
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        torrent_handle const handle = strongSelf ? strongSelf.torrentHandle : torrent_handle();
+        if (!strongSelf || !handle.is_valid() || !(handle == th) || deadline.timeIntervalSinceNow < 0) {
+            dispatch_source_cancel(timer);
+            if (th.is_valid()) {
+                for (piece_index_t piece = first; piece <= last; ++piece) {
+                    if (!th.have_piece(piece)) th.reset_piece_deadline(piece);
+                }
+            }
+            return done(nil);
+        }
+        for (piece_index_t piece = first; piece <= last; ++piece) {
+            if (!handle.have_piece(piece)) return;
+        }
+        dispatch_source_cancel(timer);
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        done(data.length == (NSUInteger)size ? data : nil);
+    });
+    dispatch_resume(timer);
+}
+
+- (NSURL *)localURLOfCompleteFileAtIndex:(int)index {
+    if (!_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull) return nil;
+    torrent_handle const th = _torrentHandle;
+    auto ti = th.torrent_file();
+    if (!ti || index < 0 || index >= ti->num_files()) return nil;
+    file_index_t const file(index);
+    int64_t const size = ti->files().file_size(file);
+    if (size > 0) {
+        piece_index_t const last = ti->map_file(file, size - 1, 0).piece;
+        for (piece_index_t piece = ti->map_file(file, 0, 0).piece; piece <= last; ++piece) {
+            if (!th.have_piece(piece)) return nil;
+        }
+    }
+    NSString *path = [self.savePath stringByAppendingPathComponent:
+                      [NSString stringWithUTF8String:ti->files().file_path(file).c_str()]];
+    return [NSURL fileURLWithPath:path];
+}
+
+- (void)saveResumeData {
+    if (!_torrentHandle.is_valid() || !_hasMetadata.load() || self.storageMode != PTStorageModeFull || _guest) return;
+    if (_torrentHandle.need_save_resume_data()) _torrentHandle.save_resume_data(torrent_handle::save_info_dict);
 }
 
 #pragma mark - Shared torrents
