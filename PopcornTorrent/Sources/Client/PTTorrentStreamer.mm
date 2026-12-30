@@ -68,6 +68,39 @@ static PTAudioTail PTAudioTailForFile(NSString *path) {
     return PTAudioTailPinned;
 }
 
+/// How many pieces a stream fetches first of a file, from both its ends.
+struct PTStartPieces {
+    int head;         // waited for before ready
+    int requiredTail; // the last pieces, waited for before ready
+    int tail;         // the last pieces, fetched first (the required ones included)
+};
+
+/// Shared by a stream's start or switch (configureController:) and a prefetch, so that a
+/// prefetched file has what the switch to it will wait for.
+static PTStartPieces PTStartPiecesOf(ptbounded::FileGeometry const& geometry, NSString *path, bool audio, bool bounded) {
+    PTStartPieces pieces;
+    int64_t const pieceLength = geometry.pieceLength;
+    pieces.head = (geometry.fileSize * 0.03) / pieceLength;
+    pieces.head = std::max(1, std::min(pieces.head, 20));
+    pieces.requiredTail = pieces.head <= 6 ? 1 : 2;
+    PTAudioTail const audioTail = audio ? PTAudioTailForFile(path) : PTAudioTailRequired;
+    if (audio) {
+        // A track: a few seconds of audio before ready, not 3 % of the file; the tail only
+        // where the format may need it at open.
+        int64_t const headBytes = std::min<int64_t>(geometry.fileSize, kAudioReadyHeadBytes);
+        int32_t const filePieces = std::max(1, int32_t((geometry.fileSize + pieceLength - 1) / pieceLength));
+        pieces.head = std::max(1, std::min<int>(filePieces, int((headBytes + pieceLength - 1) / pieceLength)));
+        pieces.requiredTail = audioTail == PTAudioTailRequired ? 1 : 0;
+    }
+    // The tail a player reads at open (MKV Cues, an MP4 moov stored at the end) is pinned at
+    // top priority: at least kTailPinBytes in whole pieces (at most 10 pieces), never fewer
+    // pieces than before. The stream still waits only for the last 1 or 2 of them, as before
+    // (full mode: only those get deadlines; the rest come right after the head window).
+    pieces.tail = audio ? (audioTail == PTAudioTailNone ? 0 : 1)
+                        : ptbounded::tailPinPieces(geometry, bounded ? ptbounded::kTailPinPieces : pieces.requiredTail);
+    return pieces;
+}
+
 @implementation PTTorrentStreamer {
     BOOL _allowsBoundedStorage;
     int64_t _storageReserve;
@@ -862,26 +895,15 @@ static PTAudioTail PTAudioTailForFile(NSString *path) {
     auto ti = th.torrent_file();
     int64_t const file_size = ti->files().file_size(file_index);
 
-    // download first pieces
-    MIN_PIECES = (ti->files().file_size(file_index) * 0.03) / ti->piece_length();
-    MIN_PIECES = std::max(1, std::min(MIN_PIECES, 20));
-    int maxEndPieces = MIN_PIECES <= 6 ? 1 : 2;
-    BOOL const audio = !bounded && self.streamProfile == PTStreamProfileAudio;
-    PTAudioTail const audioTail = audio ? PTAudioTailForFile(filePath) : PTAudioTailRequired;
-    if (audio) {
-        // A track: a few seconds of audio before ready, not 3 % of the file; the tail only
-        // where the format may need it at open.
-        int64_t const pieceLength = ti->piece_length();
-        int64_t const headBytes = std::min<int64_t>(file_size, kAudioReadyHeadBytes);
-        int32_t const filePieces = std::max(1, int32_t((file_size + pieceLength - 1) / pieceLength));
-        MIN_PIECES = std::max(1, std::min<int>(filePieces, int((headBytes + pieceLength - 1) / pieceLength)));
-        maxEndPieces = audioTail == PTAudioTailRequired ? 1 : 0;
-    }
-
     ptbounded::StreamConfig config;
     config.geometry.fileOffset = ti->files().file_offset(file_index);
     config.geometry.fileSize = file_size;
     config.geometry.pieceLength = ti->piece_length();
+    BOOL const audio = !bounded && self.streamProfile == PTStreamProfileAudio;
+    PTStartPieces const startPieces = PTStartPiecesOf(config.geometry, filePath, audio, bounded);
+    MIN_PIECES = startPieces.head;
+    int const maxEndPieces = startPieces.requiredTail;
+    int const tailPieces = startPieces.tail;
     config.budget = plan;
     config.bounded = bounded;
     config.reserveBytes = reserveBytes;
@@ -889,12 +911,6 @@ static PTAudioTail PTAudioTailForFile(NSString *path) {
     config.directoryPath = std::string(self.savePath.fileSystemRepresentation);
     config.fileExisted = fileExisted;
     config.sharedTorrent = sharedTorrent;
-    // The tail a player reads at open (MKV Cues, an MP4 moov stored at the end) is pinned at
-    // top priority: at least kTailPinBytes in whole pieces (at most 10 pieces), never fewer
-    // pieces than before. The stream still waits only for the last 1 or 2 of them, as before
-    // (full mode: only those get deadlines; the rest come right after the head window).
-    int const tailPieces = audio ? (audioTail == PTAudioTailNone ? 0 : 1)
-                                 : ptbounded::tailPinPieces(config.geometry, bounded ? ptbounded::kTailPinPieces : maxEndPieces);
     config.urgentTailPieces = bounded ? 0 : (audio ? tailPieces : maxEndPieces);
     if (bounded) {
         // A window of at least 32 MiB at top priority, fetched first by the sequential
@@ -1327,8 +1343,27 @@ static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<
     if (!ti || index < 0 || index >= ti->num_files() || index == selectedFileIndex) return;
     auto filePriorities = th.get_file_priorities();
     if (size_t(index) >= filePriorities.size() || filePriorities[size_t(index)] != dont_download) return;
+
+    // What a switch to this file will wait for, and the tail a player reads at open, before the
+    // rest of it: in file order alone the last pieces came last, and the switch waited for them
+    // whatever was already there.
+    file_index_t const file(index);
+    ptbounded::FileGeometry geometry;
+    geometry.fileOffset = ti->files().file_offset(file);
+    geometry.fileSize = ti->files().file_size(file);
+    geometry.pieceLength = ti->piece_length();
+    std::vector<int32_t> firstPieces;
+    if (geometry.valid()) {
+        NSString *path = [NSString stringWithUTF8String:ti->files().file_path(file).c_str()];
+        PTStartPieces const start = PTStartPiecesOf(geometry, path, self.streamProfile == PTStreamProfileAudio, false);
+        for (int32_t piece = geometry.firstPiece(); piece <= geometry.lastPiece(); ++piece) {
+            if (piece < geometry.firstPiece() + start.head || piece > geometry.lastPiece() - start.tail) firstPieces.push_back(piece);
+        }
+    }
+
     filePriorities[size_t(index)] = low_priority;
     th.prioritize_files(filePriorities);
+    if (auto controller = [self controller]) controller->fetchFirst(firstPieces);
     [self wakeForNewlyWantedPieces];
 }
 

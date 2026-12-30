@@ -627,6 +627,10 @@ NetworkBench swarm H); 4 near and 4 far peers: 6.5 / 7.1 / 7.5 MB/s (swarm X).
 **Piece order.** Streams stay sequential (bounded storage relies on it). An offline
 download nobody plays is rarest first (`PTTorrentDownload wantsSequentialDownload`); it
 turns sequential while it is played (`playWithHandler:`) or a stream joined it, and back.
+A file prefetched next to the stream (`prefetchFileAtIndex:`) is wanted at 1, in file order,
+except the pieces a start of that file fetches first (its head and its tail,
+`PTStartPiecesOf`): they are at 7 while the streamed file misses nothing it wants above 1
+(`StreamController::fetchFirst`), at 1 otherwise.
 
 **Peers.** Per torrent 60 → 100 (tvOS) / 80 (iOS) / 100 (Mac); session 200 → 200 / 160 /
 400; connection attempts per second 30 → 40 / 30 / 50 and at a torrent's start 30 → 40 /

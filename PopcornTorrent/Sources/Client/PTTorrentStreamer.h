@@ -161,7 +161,7 @@ typedef NS_ENUM(NSInteger, PTStreamProfile) {
                             error:(NSError * _Nullable * _Nullable)error;
 
 /**
- Downloads another file of the torrent at low priority, behind the streamed file's window (the next track of an album, so that `switchToFileWithSelection:` finds it on disk). The sequential picker fetches it in file order: its start first. Its data goes into the file itself (never libtorrent's part file), so a later stream or switch reads it. Does nothing before the metadata, in bounded mode, for the streamed file itself or an index out of range.
+ Downloads another file of the torrent at low priority, behind the streamed file's window (the next track of an album, so that `switchToFileWithSelection:` finds it on disk). What a switch to it waits for comes first, whenever the streamed file's window is on disk: its first pieces and its last ones (MKV Cues, an MP4 `moov`), counted as at a start with the same `streamProfile`. Then the rest of it, in file order. Its data goes into the file itself (never libtorrent's part file), so a later stream or switch reads it. Does nothing before the metadata, in bounded mode, for the streamed file itself or an index out of range.
 
  @param index  The file, an index in the list the selection block got (`torrentFileNames`).
  */

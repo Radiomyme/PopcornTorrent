@@ -426,6 +426,14 @@ void StreamController::noteEarlyFinish() {
     requestUpdate();
 }
 
+void StreamController::fetchFirst(std::vector<int32_t> const& pieces) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_fetchFirst.insert(pieces.begin(), pieces.end());
+    }
+    requestUpdate();
+}
+
 void StreamController::requestUpdate() {
     if (m_cancelled.load()) return;
     void *io = m_io.load(std::memory_order_acquire);
@@ -510,7 +518,13 @@ void StreamController::addPeer(std::shared_ptr<PeerPlugin> const& peer) {
 }
 
 void StreamController::onPiecePassed(lt::torrent& torrent, int32_t piece) {
-    if (!inFile(piece) || m_cancelled.load()) return;
+    if (m_cancelled.load()) return;
+    if (!inFile(piece)) {
+        // prioritize_files() applies late: a prefetched file's first piece is the sign.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_fetchFirst.empty()) requestUpdate();
+        return;
+    }
     uint8_t expected = PieceMissing;
     if (!slot(piece).compare_exchange_strong(expected, PieceVerifying)) {
         if (debugTrace()) NSLog(@"PopcornTorrent bounded: piece %d passed in state %d", piece, int(expected));
@@ -828,6 +842,7 @@ void StreamController::apply(lt::torrent& torrent, bool fromTick) {
     bool const suspended = m_suspended.load();
     if (!checking && !suspended) {
         applyPriorities(torrent, plan.priorities);
+        applyFetchFirst(torrent, plan, states);
         applyDeadlines(torrent, m_config.useDeadlines ? plan.deadlines : std::vector<std::pair<int32_t, int>>());
     }
     if (!checking && !suspended && m_earlyFinish.load() && !torrent.is_finished()) {
@@ -1006,6 +1021,29 @@ void StreamController::applyPriorities(lt::torrent& torrent, std::vector<uint8_t
         }
     }
     m_appliedPriorities = priorities;
+}
+
+void StreamController::applyFetchFirst(lt::torrent& torrent, PlanOutput const& plan, std::vector<uint8_t> const& states) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_fetchFirst.empty()) return;
+    bool needsNothing = true;
+    for (size_t i = 0; i < plan.priorities.size() && needsNothing; ++i) {
+        needsNothing = plan.priorities[i] <= 1 || pieceHasData(states[i]);
+    }
+    lt::download_priority_t const wanted = needsNothing ? lt::top_priority : lt::low_priority;
+    for (auto it = m_fetchFirst.begin(); it != m_fetchFirst.end();) {
+        lt::piece_index_t const piece(*it);
+        // A piece shared with the streamed file follows its plan.
+        if (inFile(*it) || torrent.have_piece(piece)) {
+            it = m_fetchFirst.erase(it);
+            continue;
+        }
+        // Compared every time, as in applyPriorities. 0: prioritize_files() is not applied yet;
+        // a piece fetched before it is would go to the part file.
+        auto const actual = torrent.piece_priority(piece);
+        if (actual != lt::dont_download && actual != wanted) torrent.set_piece_priority(piece, wanted);
+        ++it;
+    }
 }
 
 void StreamController::applyDeadlines(lt::torrent& torrent, std::vector<std::pair<int32_t, int>> const& deadlines) {

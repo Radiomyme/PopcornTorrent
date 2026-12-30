@@ -32,6 +32,7 @@
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/address.hpp>
 #include <libtorrent/hex.hpp>
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -863,6 +864,136 @@ static BOOL PTInternetTestsRequested(void) {
     XCTAssertTrue(local.isFileURL, @"complete: %@", local);
     XCTAssertEqualObjects(onDisk, [NSData dataWithContentsOfFile:[gPackDir stringByAppendingPathComponent:next]], @"its exact bytes");
     XCTAssertNil(outOfRange);
+}
+
+/// Which pieces of a file a torrent has, in file order.
+static std::vector<bool> piecesOf(PTTorrentStreamer *streamer, NSString *name) {
+    lt::torrent_handle handle = streamer.torrentHandle;
+    auto ti = handle.torrent_file();
+    lt::file_index_t const file(indexOfName(streamer.torrentFileNames, name));
+    lt::piece_index_t const last = ti->map_file(file, ti->files().file_size(file) - 1, 0).piece;
+    std::vector<bool> pieces;
+    for (auto piece = ti->map_file(file, 0, 0).piece; piece <= last; ++piece) pieces.push_back(handle.have_piece(piece));
+    return pieces;
+}
+
+/// "1110…": for a failure's message.
+static NSString *describe(std::vector<bool> const& pieces) {
+    NSMutableString *text = [NSMutableString string];
+    for (bool piece : pieces) [text appendString:piece ? @"1" : @"0"];
+    return text;
+}
+
+/// Streams `name` until it is complete, then prefetches `next` under a rate limit until 2 MiB
+/// of it are there.
+- (PTTorrentStreamer *)stream:(NSString *)name thenPrefetch:(NSString *)next profile:(PTStreamProfile)profile {
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:
+                                          [NSString stringWithFormat:@"%@-%ld", next.pathExtension, (long)profile]];
+    streamer.streamProfile = profile;
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+    spin(30, ^BOOL { return streamer.isFileComplete; });
+    streamer.downloadRateLimit = int(1 * kMiB);
+    [streamer prefetchFileAtIndex:indexOfName(streamer.torrentFileNames, next)];
+    spin(30, ^BOOL {
+        std::vector<bool> const pieces = piecesOf(streamer, next);
+        return std::count(pieces.begin(), pieces.end(), true) >= 32;
+    });
+    return streamer;
+}
+
+/// A prefetched video has its tail (what readiness waits for, what a player reads at open)
+/// long before the rest: the switch to it is ready from the disk, at any download rate.
+- (void)testAPrefetchedVideoHasWhatTheSwitchWaitsFor {
+    NSString *next = packFiles()[3].name; // 12 MiB, 64 KiB pieces: head 5, tail 10
+    PTTorrentStreamer *streamer = [self stream:packFiles()[2].name thenPrefetch:next profile:PTStreamProfileVideo];
+    std::vector<bool> const pieces = piecesOf(streamer, next);
+    // From here on nothing useful comes in any more.
+    streamer.downloadRateLimit = 1024;
+    auto result = std::make_shared<StreamResult>();
+    NSError *error = nil;
+    NSDate *start = [NSDate date];
+    BOOL const switched = [streamer switchToFileWithSelection:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) {
+        return indexOfName(names, next);
+    } readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+      failure:^(NSError *e) { result->error = e; } error:&error];
+    [self waitFor:streamer result:result seconds:10];
+    NSTimeInterval const took = -start.timeIntervalSinceNow;
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertGreaterThan(pieces.size(), 190u);
+    long const there = std::count(pieces.begin(), pieces.end(), true);
+    XCTAssertGreaterThanOrEqual(there, 32);
+    XCTAssertLessThan(there, 100, @"far from complete");
+    XCTAssertTrue(std::all_of(pieces.begin(), pieces.begin() + 5, [](bool p) { return p; }), @"its head");
+    XCTAssertTrue(std::all_of(pieces.end() - 10, pieces.end(), [](bool p) { return p; }), @"its tail");
+    XCTAssertTrue(switched, @"%@", error);
+    XCTAssertTrue(result->ready, @"ready without another piece: %@", result->error);
+    XCTAssertLessThan(took, 3);
+}
+
+/// The audio profile prefetches what its own start needs: a FLAC has no tail and stays in file
+/// order, an M4A may have its moov at the end.
+- (void)testAPrefetchedTrackFollowsTheAudioProfile {
+    NSString *flac = packFiles()[3].name;
+    NSString *m4a = packFiles()[4].name;
+    PTTorrentStreamer *streamer = [self stream:packFiles()[2].name thenPrefetch:flac profile:PTStreamProfileAudio];
+    std::vector<bool> const flacPieces = piecesOf(streamer, flac);
+    [self cancel:streamer deleteData:YES];
+    streamer = [self stream:packFiles()[2].name thenPrefetch:m4a profile:PTStreamProfileAudio];
+    std::vector<bool> const m4aPieces = piecesOf(streamer, m4a);
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertTrue(std::all_of(flacPieces.begin(), flacPieces.begin() + 8, [](bool p) { return p; }), @"FLAC: its start");
+    // (Its very last piece is also its neighbour's in the torrent, maybe the streamed file's.)
+    XCTAssertFalse(std::any_of(flacPieces.end() - 10, flacPieces.end() - 1, [](bool p) { return p; }), @"FLAC: not its end: %@", describe(flacPieces));
+    XCTAssertTrue(std::all_of(m4aPieces.begin(), m4aPieces.begin() + 8, [](bool p) { return p; }), @"M4A: its start");
+    XCTAssertTrue(m4aPieces.back(), @"M4A: its last piece");
+    XCTAssertFalse(m4aPieces[m4aPieces.size() - 3], @"M4A: only that one");
+}
+
+/// Prefetched while the streamed file still downloads: its first pieces wait for everything
+/// the stream wants soon, then pass before the rest of the streamed file.
+- (void)testAPrefetchWaitsForTheStreamsWindow {
+    NSString *name = packFiles()[3].name;
+    NSString *next = packFiles()[4].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"window"];
+    streamer.downloadRateLimit = int(512 * kKiB);
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, name); }];
+    [self waitFor:streamer result:result seconds:30];
+    // A seek to the middle: the window there is all missing when the prefetch starts.
+    int64_t const seek = 6 * kMiB;
+    streamer.readPosition = seek;
+    [streamer prefetchFileAtIndex:indexOfName(streamer.torrentFileNames, next)];
+    __block std::vector<bool> streamed, prefetched;
+    __block BOOL windowFirst = NO, seen = NO;
+    spin(30, ^BOOL {
+        prefetched = piecesOf(streamer, next);
+        streamed = piecesOf(streamer, name);
+        if (!seen && prefetched[prefetched.size() - 2]) {
+            seen = YES;
+            auto const window = streamed.begin() + seek / (64 * kKiB) + 1;
+            windowFirst = std::all_of(window, window + 4, [](bool p) { return p; })
+                && std::all_of(streamed.end() - 10, streamed.end(), [](bool p) { return p; });
+        }
+        return std::all_of(prefetched.end() - 10, prefetched.end(), [](bool p) { return p; });
+    });
+    long const streamedCount = std::count(streamed.begin(), streamed.end(), true);
+    [self cancel:streamer deleteData:YES];
+
+    XCTAssertTrue(seen, @"the prefetched file's tail came: %@, streamed %@", describe(prefetched), describe(streamed));
+    XCTAssertTrue(windowFirst, @"after the streamed file's window and tail: %@", describe(streamed));
+    XCTAssertLessThan(streamedCount, 100, @"before the rest of the streamed file");
 }
 
 /// A torrent whose streamed file is complete is paused (finishTorrent:, no seeding): a file

@@ -175,6 +175,10 @@ public:
     /// (PTTorrentStreamer torrentFinishedAlert:). Asks for a plan, and makes sure the torrent
     /// connects to its known peers again once that plan wants the missing pieces (see apply).
     void noteEarlyFinish();
+    /// Full mode: pieces of another file of the torrent (a prefetched one, already wanted at low
+    /// priority) to fetch before the rest of it. At top priority while nothing this stream needs
+    /// soon is missing (its window, its tail, what a reader waits for), else back to low.
+    void fetchFirst(std::vector<int32_t> const& pieces);
     /// Shared torrents (a stream joined a download's torrent): only the newest controller of
     /// a torrent drives its priorities and deadlines. `suspendPlanning` hands the torrent
     /// over (this controller's deadlines are reset; its state, verification and HTTP reads go
@@ -200,6 +204,7 @@ private:
     PinSet pins() const;
     void apply(libtorrent::torrent& torrent, bool fromTick);
     void applyPriorities(libtorrent::torrent& torrent, std::vector<uint8_t> const& priorities);
+    void applyFetchFirst(libtorrent::torrent& torrent, PlanOutput const& plan, std::vector<uint8_t> const& states);
     void applyDeadlines(libtorrent::torrent& torrent, std::vector<std::pair<int32_t, int>> const& deadlines);
     void resetDeadlines(libtorrent::torrent& torrent);
     void releasePieces(libtorrent::torrent& torrent, std::vector<int32_t> const& pieces, uint8_t newState);
@@ -320,6 +325,7 @@ private:
     mutable std::mutex m_mutex;
     std::multimap<int32_t, Waiter> m_waiters;
     std::map<int64_t, Reader> m_readers;
+    std::set<int32_t> m_fetchFirst;           // fetchFirst: those still missing (m_mutex)
     int64_t m_nextReader = 0;
     int64_t m_primaryReader = -1;
     std::function<void()> m_availabilityHandler;
