@@ -996,6 +996,32 @@ static NSString *describe(std::vector<bool> const& pieces) {
     XCTAssertLessThan(streamedCount, 100, @"before the rest of the streamed file");
 }
 
+/// The finish of the streamed file may be handled after a prefetch asked for another file (a
+/// busy device): it must not pause the torrent the prefetch needs.
+- (void)testAFinishHandledAfterThePrefetchDoesNotStopIt {
+    NSString *next = packFiles()[3].name;
+    auto result = std::make_shared<StreamResult>();
+    PTTorrentStreamer *streamer = [[PTTorrentStreamer alloc] init];
+    streamer.downloadDirectoryOverride = [[self streamDirectory] stringByAppendingPathComponent:@"late"];
+    [streamer startStreamingFromMultiTorrentFileOrMagnetLink:gPrivateTorrent progress:^(PTTorrentStatus s) {}
+        readyToPlay:^(NSURL *u, NSURL *f) { result->serverURL = u; result->ready = YES; }
+        failure:^(NSError *e) { result->error = e; }
+        selectFileToStream:^int(NSArray<NSString *> *names, NSArray<NSNumber *> *sizes) { return indexOfName(names, packFiles()[2].name); }];
+    [self waitFor:streamer result:result seconds:30];
+    spin(30, ^BOOL { return streamer.isFileComplete; });
+    streamer.downloadRateLimit = int(1 * kMiB);
+    [streamer prefetchFileAtIndex:indexOfName(streamer.torrentFileNames, next)];
+    [streamer torrentFinishedAlert:streamer.torrentHandle];
+    __block long there = 0;
+    spin(15, ^BOOL {
+        std::vector<bool> const pieces = piecesOf(streamer, next);
+        there = std::count(pieces.begin(), pieces.end(), true);
+        return there >= 32;
+    });
+    [self cancel:streamer deleteData:YES];
+    XCTAssertGreaterThanOrEqual(there, 32);
+}
+
 /// A torrent whose streamed file is complete is paused (finishTorrent:, no seeding): a file
 /// prefetched then still downloads.
 - (void)testPrefetchOnAFinishedTorrentDownloads {

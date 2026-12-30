@@ -8,6 +8,7 @@
 #import <fcntl.h>
 #import <sys/mount.h>
 #import <vector>
+#import <set>
 #import <mutex>
 #import <atomic>
 #import <libtorrent/bencode.hpp>
@@ -135,6 +136,10 @@ static PTStartPieces PTStartPiecesOf(ptbounded::FileGeometry const& geometry, NS
     std::atomic<int> _downloadRateLimit;
     // PTStreamProfile.
     std::atomic<int> _streamProfile;
+    // The files asked for next to the streamed one (prefetchFileAtIndex:, fetchFileAtIndex:),
+    // by index: written from the callers' threads, read from the alerts queue.
+    std::mutex _otherFilesMutex;
+    std::set<int> _otherFiles;
 }
 
 - (instancetype)init {
@@ -481,6 +486,10 @@ static PTStartPieces PTStartPiecesOf(ptbounded::FileGeometry const& geometry, NS
     self.streaming = NO;
     _torrentStatus = (PTTorrentStatus){0, 0, 0, 0, 0, 0};
     _isFinished = false;
+    {
+        std::lock_guard<std::mutex> lock(_otherFilesMutex);
+        _otherFiles.clear();
+    }
     @synchronized (self) {
         _storageMode = PTStorageModeUndetermined;
     }
@@ -1203,7 +1212,45 @@ static PTStartPieces PTStartPiecesOf(ptbounded::FileGeometry const& geometry, NS
 
     // Stop the finished torrent (no seeding); it is removed from the session at cancel.
     // A stream that joined a download's torrent leaves that to the download.
-    if (!_guest) [self.session finishTorrent:self];
+    if (_guest) return;
+    if (![self isAnotherFileMissing:th]) [self.session finishTorrent:self];
+    // Another file was asked for before this alert was handled, or between the two lines of
+    // this check: the torrent goes on, with the seeds the finish dropped. Not read from
+    // libtorrent's state: prioritize_files() takes a disk-thread round trip, and until then
+    // the torrent still says finished.
+    if (th.is_valid() && [self isAnotherFileMissing:th]) {
+        _isFinished = true;
+        [self wakeForNewlyWantedPieces];
+    }
+}
+
+/// A file asked for next to the streamed one still has pieces missing.
+- (BOOL)isAnotherFileMissing:(torrent_handle)th {
+    std::set<int> files;
+    {
+        std::lock_guard<std::mutex> lock(_otherFilesMutex);
+        files = _otherFiles;
+    }
+    if (files.empty()) return NO;
+    auto ti = th.torrent_file();
+    if (!ti) return NO;
+    torrent_status const status = th.status(torrent_handle::query_pieces);
+    for (int index : files) {
+        ptbounded::FileGeometry geometry;
+        geometry.fileOffset = ti->files().file_offset(file_index_t(index));
+        geometry.fileSize = ti->files().file_size(file_index_t(index));
+        geometry.pieceLength = ti->piece_length();
+        bool complete = true;
+        // -1: a seeding torrent has no piece list, and nothing missing.
+        if (presentFileBytes(geometry, status, &complete) >= 0 && !complete) return YES;
+    }
+    return NO;
+}
+
+/// To call before the file's priority is set: a finish handled meanwhile must know of it.
+- (void)noteOtherFile:(int)index {
+    std::lock_guard<std::mutex> lock(_otherFilesMutex);
+    _otherFiles.insert(index);
 }
 
 #pragma mark - Stream profile
@@ -1361,6 +1408,7 @@ static void PTFileListOf(std::shared_ptr<const torrent_info> const& ti, NSArray<
         }
     }
 
+    [self noteOtherFile:index];
     filePriorities[size_t(index)] = low_priority;
     th.prioritize_files(filePriorities);
     if (auto controller = [self controller]) controller->fetchFirst(firstPieces);
@@ -1410,6 +1458,7 @@ static int64_t const kFetchedFileMaxBytes = 4 * 1024 * 1024;
     if (index != selectedFileIndex) {
         auto filePriorities = th.get_file_priorities();
         if (size_t(index) < filePriorities.size() && filePriorities[size_t(index)] != top_priority) {
+            [self noteOtherFile:index];
             filePriorities[size_t(index)] = top_priority;
             th.prioritize_files(filePriorities);
             [self wakeForNewlyWantedPieces];
